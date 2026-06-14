@@ -25,6 +25,7 @@
 import type { Request, Response, NextFunction, RequestHandler } from "express";
 import { paymentMiddleware, x402ResourceServer } from "@x402/express";
 import { HTTPFacilitatorClient, type FacilitatorConfig } from "@x402/core/server";
+import { x402Version } from "@x402/core";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
 import { TrustEngine } from "../core/engine.js";
 import { buildDiscoveryExtension, buildManifestEntry } from "../core/discovery.js";
@@ -49,6 +50,53 @@ export interface TrustHandler extends RequestHandler {
 }
 
 const RETRY_DELAY_MS = 15_000;
+
+/** The accepts-shape the engine emits (a subset of x402 PaymentRequirements). */
+interface RouteAccept {
+  scheme: string;
+  network: string;
+}
+
+/**
+ * Assert the facilitator's advertised supported-kinds cover EVERY paid route's
+ * accepts. This closes the silent fail-OPEN hazard: the x402 SDK's
+ * paymentMiddleware was built with `syncFacilitatorOnStart=false`, so it never
+ * runs `validateRouteConfiguration()` itself. When a route's
+ * `(x402Version, scheme, network)` has no matching supported kind, the SDK's
+ * per-request `buildPaymentRequirements()` THROWS, the express adapter routes
+ * that throw to `next(error)`, and OUR `next` callback is the fulfillment path —
+ * so the throw would serve the paid upstream FREE (verified at runtime).
+ *
+ * By validating here, a mismatch turns into a thrown error caught by the
+ * fail-closed retry loop: paid routes stay 503, and we NEVER report "active".
+ *
+ * `getSupportedKind` requires the EXACT (version, network, scheme) the SDK uses
+ * to build requirements at request time — `x402Version` (=2) is the SDK's own
+ * constant; `scheme`/`network` come from the route's accepts.
+ */
+function assertSupportedKinds(
+  server: { getSupportedKind: (v: number, network: string, scheme: string) => unknown },
+  accepts: RouteAccept[],
+): void {
+  const missing: string[] = [];
+  for (const accept of accepts) {
+    const kind = server.getSupportedKind(
+      x402Version,
+      accept.network,
+      accept.scheme,
+    );
+    if (!kind) {
+      missing.push(
+        `expected (x402Version=${x402Version}, scheme='${accept.scheme}', network='${accept.network}') — not advertised by facilitator /supported`,
+      );
+    }
+  }
+  if (missing.length > 0) {
+    throw new Error(
+      `facilitator supported-kinds mismatch — paid route has no matching settlement kind: ${missing.join("; ")}`,
+    );
+  }
+}
 
 export function trustMiddleware(cfg: TrustMiddlewareConfig): TrustHandler {
   const engine = new TrustEngine(cfg);
@@ -108,6 +156,18 @@ export function trustMiddleware(cfg: TrustMiddlewareConfig): TrustHandler {
       // Fetch supported kinds from the facilitator. Throws if unreachable —
       // caught below, reported false, retried.
       await server.initialize();
+
+      // FAIL CLOSED on a SUCCESSFUL handshake whose supported-kinds don't match
+      // the route's accepts. Without this, the SDK route-gating silently no-ops
+      // and the paid upstream is served FREE (see assertSupportedKinds). Throws
+      // → caught below → route stays 503, never reports "active".
+      assertSupportedKinds(
+        server as unknown as {
+          getSupportedKind: (v: number, network: string, scheme: string) => unknown;
+        },
+        engine.buildAccepts() as RouteAccept[],
+      );
+
       activePaymentMiddleware = paymentMiddleware(
         routes as Parameters<typeof paymentMiddleware>[0],
         server,

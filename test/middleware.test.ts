@@ -40,14 +40,20 @@ function startUpstream(payload: unknown): Promise<{ url: string; close: () => vo
 }
 
 // ── a fake x402 facilitator: /supported + /verify(valid) + /settle ───────────
-function startFacilitator(): Promise<{ url: string; close: () => void }> {
+// `kinds` defaults to the MATCHED kind (x402Version 2, exact, our network). Pass
+// a mismatched/empty kinds array to exercise the fail-OPEN hazard (the gate must
+// then FAIL CLOSED with 503, never serve the paid upstream).
+const MATCHED_KINDS = [{ x402Version: 2, scheme: "exact", network: NETWORK }];
+function startFacilitator(
+  kinds: unknown[] = MATCHED_KINDS,
+): Promise<{ url: string; close: () => void }> {
   return new Promise((resolve) => {
     const srv = http.createServer((req, res) => {
       res.setHeader("content-type", "application/json");
       if (req.url?.endsWith("/supported")) {
         res.end(
           JSON.stringify({
-            kinds: [{ x402Version: 2, scheme: "exact", network: NETWORK }],
+            kinds,
             extensions: [],
             signers: {},
           }),
@@ -204,6 +210,109 @@ test("facilitator unreachable → paid route FAILS CLOSED (503)", async () => {
 
   handler.stop();
   up.close();
+  app.close();
+});
+
+// ── the fail-OPEN regression: a SUCCESSFUL handshake whose advertised
+//    supported-kinds do NOT match the route's accepts. The x402 SDK's
+//    route-gating silently no-ops in this state (its per-request
+//    buildPaymentRequirements throws → the adapter calls next(error) → our
+//    `next` is the fulfillment path → the paid upstream is served FREE). The
+//    matched-version tests above pass against a MATCHED fake facilitator, so
+//    they never catch this. Each case below MUST fail closed (503), never
+//    200-with-data. ───────────────────────────────────────────────────────────
+const MISMATCH_CASES: Array<{ label: string; kinds: unknown[] }> = [
+  {
+    label: "mismatched x402Version (facilitator advertises 1, route needs 2)",
+    kinds: [{ x402Version: 1, scheme: "exact", network: NETWORK }],
+  },
+  {
+    label: "mismatched network",
+    kinds: [{ x402Version: 2, scheme: "exact", network: "eip155:8453" }],
+  },
+  {
+    label: "missing scheme (advertises 'upto', not 'exact')",
+    kinds: [{ x402Version: 2, scheme: "upto", network: NETWORK }],
+  },
+  { label: "empty supported kinds", kinds: [] },
+];
+
+for (const { label, kinds } of MISMATCH_CASES) {
+  test(`supported-kinds ${label} → FAILS CLOSED (503), never 200-with-data`, async () => {
+    const SECRET = { secret: "PAID-DATA-MUST-NOT-LEAK", price: 64000 };
+    const up = await startUpstream(SECRET);
+    const fac = await startFacilitator(kinds);
+    const handler = trustMiddleware({
+      upstream: up.url,
+      price: { perCallUsdc: "0.01" },
+      payTo: PAY_TO,
+      network: NETWORK,
+      facilitatorUrl: fac.url,
+      attestationKey: PPB_KEY,
+    });
+    const app = await startApp(handler);
+
+    // Give the (succeeding) handshake + validation time to run. Because the
+    // supported-kinds don't match, the middleware must NEVER activate — the
+    // route stays fail-closed. Poll a while to prove it never flips to serving.
+    let leaked = false;
+    let last = 0;
+    await waitFor(async () => {
+      const r = await fetch(`${app.url}/wrapped/`);
+      last = r.status;
+      const body = await r.text();
+      const att = r.headers.get("x-byte-attestation");
+      if (r.status === 200 && (att || body.includes("PAID-DATA-MUST-NOT-LEAK"))) {
+        leaked = true;
+        return true; // stop early, we've already failed
+      }
+      return false; // keep polling the full window
+    }, 2000);
+
+    assert.equal(leaked, false, `paid upstream LEAKED FREE on a ${label} handshake`);
+
+    // And the steady-state must be a fail-closed 503 (not a 200, not a 402 —
+    // there is no settlement kind, so a 402 challenge would be a lie).
+    const r = await fetch(`${app.url}/wrapped/`);
+    const body = await r.text();
+    assert.equal(r.status, 503, `expected fail-closed 503, got ${r.status} (last poll ${last})`);
+    assert.equal(r.headers.get("x-byte-attestation"), null, "no receipt on a fail-closed route");
+    assert.ok(!body.includes("PAID-DATA-MUST-NOT-LEAK"), "fail-closed body must not carry upstream data");
+    const json = JSON.parse(body);
+    assert.equal(json.error, "payment_unavailable");
+
+    handler.stop();
+    up.close();
+    fac.close();
+    app.close();
+  });
+}
+
+test("matched supported-kinds → unpaid GET is 402 (NOT 503), gate is active", async () => {
+  // The positive control for the mismatch suite: a MATCHED facilitator must
+  // activate and challenge with 402 — proving the new guard doesn't over-block.
+  const up = await startUpstream({ ok: true });
+  const fac = await startFacilitator(); // defaults to MATCHED_KINDS
+  const handler = trustMiddleware({
+    upstream: up.url,
+    price: { perCallUsdc: "0.01" },
+    payTo: PAY_TO,
+    network: NETWORK,
+    facilitatorUrl: fac.url,
+    attestationKey: PPB_KEY,
+  });
+  const app = await startApp(handler);
+
+  let status = 0;
+  const got402 = await waitFor(async () => {
+    status = (await fetch(`${app.url}/wrapped/`)).status;
+    return status === 402;
+  });
+  assert.ok(got402, `matched kinds must activate → 402, last status ${status}`);
+
+  handler.stop();
+  up.close();
+  fac.close();
   app.close();
 });
 

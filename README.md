@@ -1,6 +1,6 @@
 # @payperbyte/x402-middleware
 
-**Drop-in x402 Trust Middleware.** Put it in front of any data endpoint and instantly get:
+**Drop-in Foreseal Gate.** Put it in front of any data endpoint and instantly get:
 
 1. **USDC pay-per-call over x402** — unpaid request → HTTP 402 challenge; on payment, proxy upstream and return the bytes.
 2. **A verify-before-act receipt** — an EIP-712 `PayloadAttestation` over the *exact bytes served*, emitted as the `X-BYTE-Attestation` header. A buyer recomputes the hash and recovers the signer **before acting**.

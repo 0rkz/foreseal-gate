@@ -1,0 +1,318 @@
+/**
+ * End-to-end middleware behavior against a fake upstream + fake facilitator.
+ *
+ * Covers the spec's acceptance criteria that are exercisable without real
+ * on-chain settlement:
+ *   - unpaid GET → 402 with an x402 challenge (the accepts we built)
+ *   - facilitator unreachable → paid route FAILS CLOSED (503), never serves free
+ *   - paid GET → proxies upstream + returns bytes + X-BYTE-Attestation receipt,
+ *     and the receipt verifies (recovered signer = PPB attester)
+ *   - telemetry rows recorded; uptime/latency score reads back
+ *   - schema violation → fail closed (502), no receipt
+ *   - discovery.list → a manifest entry is produced under the provider's name
+ */
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import express from "express";
+import type { AddressInfo } from "node:net";
+import { privateKeyToAccount } from "viem/accounts";
+import { trustMiddleware } from "../src/express/index.js";
+import { verifyReceipt, parseReceiptHeader } from "../src/core/index.js";
+
+const PPB_KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
+const PAY_TO = "0x07B8C1D531958A3193eA527aea52A9f26bcfE91B" as const;
+const NETWORK = "eip155:84532"; // base-sepolia: a known net so USDC resolves
+
+// ── a fake upstream that returns a fixed JSON body ───────────────────────────
+function startUpstream(payload: unknown): Promise<{ url: string; close: () => void }> {
+  return new Promise((resolve) => {
+    const srv = http.createServer((_req, res) => {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(payload));
+    });
+    srv.listen(0, () => {
+      const port = (srv.address() as AddressInfo).port;
+      resolve({ url: `http://127.0.0.1:${port}`, close: () => srv.close() });
+    });
+  });
+}
+
+// ── a fake x402 facilitator: /supported + /verify(valid) + /settle ───────────
+function startFacilitator(): Promise<{ url: string; close: () => void }> {
+  return new Promise((resolve) => {
+    const srv = http.createServer((req, res) => {
+      res.setHeader("content-type", "application/json");
+      if (req.url?.endsWith("/supported")) {
+        res.end(
+          JSON.stringify({
+            kinds: [{ x402Version: 2, scheme: "exact", network: NETWORK }],
+            extensions: [],
+            signers: {},
+          }),
+        );
+        return;
+      }
+      if (req.url?.endsWith("/verify")) {
+        res.end(JSON.stringify({ isValid: true, payer: "0xPayer" }));
+        return;
+      }
+      if (req.url?.endsWith("/settle")) {
+        res.end(
+          JSON.stringify({
+            success: true,
+            transaction: "0xdeadbeef",
+            network: NETWORK,
+            payer: "0xPayer",
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+    srv.listen(0, () => {
+      const port = (srv.address() as AddressInfo).port;
+      resolve({ url: `http://127.0.0.1:${port}`, close: () => srv.close() });
+    });
+  });
+}
+
+function startApp(handler: express.RequestHandler): Promise<{ url: string; close: () => void }> {
+  return new Promise((resolve) => {
+    const app = express();
+    app.use(express.json());
+    app.use("/wrapped", handler);
+    const srv = app.listen(0, () => {
+      const port = (srv.address() as AddressInfo).port;
+      resolve({ url: `http://127.0.0.1:${port}`, close: () => srv.close() });
+    });
+  });
+}
+
+async function waitFor(
+  pred: () => boolean | Promise<boolean>,
+  ms = 6000,
+): Promise<boolean> {
+  const start = Date.now();
+  while (Date.now() - start < ms) {
+    if (await pred()) return true;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return await pred();
+}
+
+/** Decode the x402 v2 PAYMENT-REQUIRED challenge header (base64 JSON). */
+function decodeChallenge(headerValue: string): { accepts: any[] } {
+  return JSON.parse(Buffer.from(headerValue, "base64").toString("utf8"));
+}
+
+/**
+ * Forge a complete x402 v2 PAYMENT-SIGNATURE for our fake facilitator. The
+ * `accepted` is echoed straight from the 402 challenge's accepts[0], so the
+ * server's findMatchingRequirements deep-equal matches; our fake /verify then
+ * approves it.
+ */
+function forgePaymentHeader(accepted: any): string {
+  const payload = {
+    x402Version: 2,
+    scheme: accepted.scheme,
+    network: accepted.network,
+    accepted,
+    payload: {},
+  };
+  return Buffer.from(JSON.stringify(payload), "utf8").toString("base64");
+}
+
+/** GET a paid route with a forged payment derived from its own 402 challenge. */
+async function paidGet(
+  url: string,
+  init?: RequestInit,
+): Promise<Response> {
+  const challenge = await fetch(url, init);
+  const hdr = challenge.headers.get("payment-required");
+  if (!hdr) return challenge; // not a 402 (e.g. 503) — let caller assert
+  const { accepts } = decodeChallenge(hdr);
+  return fetch(url, {
+    ...init,
+    headers: {
+      ...(init?.headers ?? {}),
+      "PAYMENT-SIGNATURE": forgePaymentHeader(accepts[0]),
+    },
+  });
+}
+
+test("unpaid GET returns 402 with an x402 challenge", async () => {
+  const up = await startUpstream({ ok: true });
+  const fac = await startFacilitator();
+  const handler = trustMiddleware({
+    upstream: up.url,
+    price: { perCallUsdc: "0.01" },
+    payTo: PAY_TO,
+    network: NETWORK,
+    facilitatorUrl: fac.url,
+    attestationKey: PPB_KEY,
+  });
+  const app = await startApp(handler);
+
+  // Poll: once the payment middleware is active, unpaid GET → 402.
+  let status = 0;
+  const got402 = await waitFor(async () => {
+    const r = await fetch(`${app.url}/wrapped/`);
+    status = r.status;
+    return status === 402;
+  });
+  assert.ok(got402, `expected 402 once active, last status ${status}`);
+
+  // x402 v2 carries the challenge in the PAYMENT-REQUIRED header (base64 JSON).
+  const challenge = await fetch(`${app.url}/wrapped/`);
+  const hdr = challenge.headers.get("payment-required");
+  assert.ok(hdr, "402 carries a PAYMENT-REQUIRED header");
+  const { accepts } = decodeChallenge(hdr!);
+  assert.ok(Array.isArray(accepts) && accepts.length >= 1, "challenge has accepts");
+  assert.equal(accepts[0].scheme, "exact");
+  assert.equal(accepts[0].network, NETWORK);
+  assert.equal(accepts[0].payTo, PAY_TO);
+
+  handler.stop();
+  up.close();
+  fac.close();
+  app.close();
+});
+
+test("facilitator unreachable → paid route FAILS CLOSED (503)", async () => {
+  const up = await startUpstream({ ok: true });
+  const handler = trustMiddleware({
+    upstream: up.url,
+    price: { perCallUsdc: "0.01" },
+    payTo: PAY_TO,
+    network: NETWORK,
+    // a dead facilitator port — never comes up
+    facilitatorUrl: "http://127.0.0.1:1",
+    attestationKey: PPB_KEY,
+  });
+  const app = await startApp(handler);
+
+  const r = await fetch(`${app.url}/wrapped/`);
+  assert.equal(r.status, 503, "must fail closed when facilitator is down");
+  const body = await r.json();
+  assert.equal(body.error, "payment_unavailable");
+
+  // and it must NEVER have proxied the upstream / served data
+  assert.notEqual(r.status, 200);
+
+  handler.stop();
+  up.close();
+  app.close();
+});
+
+test("paid GET proxies upstream + returns a verifiable X-BYTE-Attestation", async () => {
+  const payload = { asset: "BTC", price: 64000, n: 42 };
+  const up = await startUpstream(payload);
+  const fac = await startFacilitator();
+  const handler = trustMiddleware({
+    upstream: up.url,
+    price: { perCallUsdc: "0.01" },
+    payTo: PAY_TO,
+    network: NETWORK,
+    facilitatorUrl: fac.url,
+    attestationKey: PPB_KEY,
+  });
+  const app = await startApp(handler);
+
+  // wait for payment middleware active
+  await waitFor(async () => (await fetch(`${app.url}/wrapped/`)).status === 402);
+
+  // a paid request: forge a valid v2 payment from the route's own 402 challenge.
+  const r = await paidGet(`${app.url}/wrapped/`);
+  assert.equal(r.status, 200, "paid GET must return the upstream bytes");
+
+  const text = await r.text();
+  const receiptHeader = r.headers.get("x-byte-attestation");
+  assert.ok(receiptHeader, "paid 200 must carry X-BYTE-Attestation");
+
+  const receipt = parseReceiptHeader(receiptHeader!);
+  const verdict = await verifyReceipt(text, receipt);
+  assert.equal(verdict.verified, true, verdict.reason);
+
+  // recovered signer === the PPB attester (delivery tier)
+  const expected = privateKeyToAccount(PPB_KEY).address.toLowerCase();
+  assert.equal(verdict.recoveredSigner?.toLowerCase(), expected);
+  assert.equal(handler.attesterAddress()?.toLowerCase(), expected);
+
+  // telemetry recorded + score reads back
+  const score = handler.getScore();
+  assert.ok(score && score.calls >= 1);
+  assert.equal(score!.okCalls >= 1, true);
+  assert.equal(score!.uptime > 0, true);
+  assert.match(score!.note, /NOT a quality SLA/);
+
+  handler.stop();
+  up.close();
+  fac.close();
+  app.close();
+});
+
+test("schema violation → fail closed (502), no receipt", async () => {
+  // upstream returns a number where the schema requires a string
+  const up = await startUpstream({ verdict: 123 });
+  const fac = await startFacilitator();
+  const handler = trustMiddleware({
+    upstream: up.url,
+    price: { perCallUsdc: "0.01" },
+    payTo: PAY_TO,
+    network: NETWORK,
+    facilitatorUrl: fac.url,
+    attestationKey: PPB_KEY,
+    schema: {
+      type: "object",
+      required: ["verdict"],
+      properties: { verdict: { type: "string" } },
+    },
+  });
+  const app = await startApp(handler);
+  await waitFor(async () => (await fetch(`${app.url}/wrapped/`)).status === 402);
+
+  const r = await paidGet(`${app.url}/wrapped/`);
+
+  assert.equal(r.status, 502, "schema mismatch must fail closed");
+  assert.equal(r.headers.get("x-byte-attestation"), null, "no receipt on a non-conforming payload");
+  const body = await r.json();
+  assert.equal(body.error, "upstream_schema_violation");
+
+  handler.stop();
+  up.close();
+  fac.close();
+  app.close();
+});
+
+test("discovery.list → a manifest entry under the provider's name", async () => {
+  const up = await startUpstream({ ok: true });
+  const handler = trustMiddleware({
+    upstream: up.url,
+    price: { perCallUsdc: "0.02" },
+    payTo: PAY_TO,
+    network: NETWORK,
+    facilitatorUrl: "http://127.0.0.1:1",
+    attestationKey: PPB_KEY,
+    discovery: {
+      list: true,
+      name: "Acme Quotes",
+      description: "Real-time Acme price quotes",
+      category: "financial",
+    },
+  });
+  const entry = handler.manifestEntry("https://acme.example/quotes");
+  assert.ok(entry);
+  assert.equal(entry!.name, "Acme Quotes");
+  assert.equal(entry!.category, "financial");
+  assert.equal(entry!.method, "GET");
+  assert.ok(entry!.accepts.length >= 1);
+  assert.equal(entry!.receipt?.header, "X-BYTE-Attestation");
+  assert.equal(entry!.receipt?.tier, "delivery");
+  assert.ok(entry!.receipt?.attester);
+
+  handler.stop();
+  up.close();
+});

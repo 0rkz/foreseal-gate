@@ -1,0 +1,241 @@
+/**
+ * @payperbyte/x402-middleware/express — the drop-in Express middleware.
+ *
+ *   import { trustMiddleware } from "@payperbyte/x402-middleware/express";
+ *   app.use(express.json());
+ *   app.use(trustMiddleware({
+ *     upstream: "https://my-api.internal/quote",
+ *     price: { perCallUsdc: "0.01" },
+ *     payTo: "0xProviderUSDCAddress",
+ *   }));
+ *
+ * It generalizes x402-gateway/src/index.ts:
+ *   - buildAccepts + paymentMiddleware wiring (via the TrustEngine + the same
+ *     @x402/express primitives the gateway uses)
+ *   - the fail-closed-503 retry pattern VERBATIM — paid routes 503 until the
+ *     facilitator is reachable; paid data is NEVER served free
+ *   - on verified payment, proxies upstream and returns the bytes + the
+ *     X-BYTE-Attestation receipt over the EXACT bytes
+ *
+ * The returned handler gates the route it is mounted on. Mount it with
+ * `app.use(path, trustMiddleware(cfg))` to wrap a single upstream, or pass a
+ * `routeMatch` to scope it.
+ */
+
+import type { Request, Response, NextFunction, RequestHandler } from "express";
+import { paymentMiddleware, x402ResourceServer } from "@x402/express";
+import { HTTPFacilitatorClient, type FacilitatorConfig } from "@x402/core/server";
+import { ExactEvmScheme } from "@x402/evm/exact/server";
+import { TrustEngine } from "../core/engine.js";
+import { buildDiscoveryExtension, buildManifestEntry } from "../core/discovery.js";
+import type {
+  TrustMiddlewareConfig,
+  DeliveryScore,
+} from "../core/types.js";
+import type { ManifestEntry } from "../core/discovery.js";
+
+export interface TrustHandler extends RequestHandler {
+  /** The engine backing this handler (telemetry score, attester, etc.). */
+  engine: TrustEngine;
+  /** Basic uptime/latency read-back (null if a custom telemetrySink was set). */
+  getScore(): DeliveryScore | null;
+  /** The address a buyer recovers from receipts (delivery=PPB, provenance=provider). */
+  attesterAddress(): string | null;
+  /** A single-resource x402 manifest entry, if discovery.list was set. */
+  manifestEntry(resourceUrl: string): ManifestEntry | null;
+  /** Stop the facilitator-retry loop (for graceful shutdown / tests). The route
+   *  stays fail-closed (503) if it was never activated. */
+  stop(): void;
+}
+
+const RETRY_DELAY_MS = 15_000;
+
+export function trustMiddleware(cfg: TrustMiddlewareConfig): TrustHandler {
+  const engine = new TrustEngine(cfg);
+  const isPost = engine.cfg.method === "POST";
+
+  // The x402 RoutesConfig: one route, the route this handler gates. We match on
+  // the buyer's method but ANY path under the mount point ("*") so the proxy can
+  // forward sub-paths to the upstream.
+  const routeKey = `${engine.cfg.method} *`;
+  const routes: Record<string, unknown> = {
+    [routeKey]: {
+      accepts: engine.buildAccepts(),
+      description: cfg.discovery?.description ?? "x402 Trust Middleware resource",
+      ...(cfg.discovery?.list
+        ? { extensions: buildDiscoveryExtension(cfg.discovery.name, isPost) }
+        : {}),
+    },
+  };
+
+  // ── fail-closed-503 retry state machine (VERBATIM from the gateway) ─────────
+  // setup ran-once-at-startup would serve paid data FREE if it lost the boot
+  // race against the facilitator. Instead: retry forever, and gate paid routes
+  // 503 until ready. Paid data is never given away.
+  let activePaymentMiddleware:
+    | ((req: Request, res: Response, next: NextFunction) => void)
+    | null = null;
+  let stopped = false;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  async function setupPaymentMiddleware(): Promise<boolean> {
+    try {
+      const facilitatorConfig: FacilitatorConfig = {
+        url: engine.cfg.facilitatorUrl,
+      };
+      if (engine.cfg.facilitatorAuth === "cdp") {
+        // Lazy import so tsc/build stay green when @coinbase/x402 is absent (the
+        // gate is off by default). Before flipping: `npm i @coinbase/x402`.
+        const pkg = "@coinbase/x402";
+        const cdp: { facilitator?: { createAuthHeaders?: unknown }; createAuthHeaders?: unknown } =
+          await import(pkg);
+        const createAuthHeaders =
+          cdp?.facilitator?.createAuthHeaders ?? cdp?.createAuthHeaders;
+        if (typeof createAuthHeaders !== "function") {
+          throw new Error(
+            "facilitatorAuth='cdp' but @coinbase/x402 exposed no createAuthHeaders — " +
+              "run `npm i @coinbase/x402` and verify the export.",
+          );
+        }
+        (facilitatorConfig as { createAuthHeaders?: unknown }).createAuthHeaders =
+          createAuthHeaders;
+      }
+      const facilitator = new HTTPFacilitatorClient(facilitatorConfig);
+      const server = new x402ResourceServer(facilitator).register(
+        engine.cfg.caip2 as `${string}:${string}`,
+        new ExactEvmScheme(),
+      );
+      // Fetch supported kinds from the facilitator. Throws if unreachable —
+      // caught below, reported false, retried.
+      await server.initialize();
+      activePaymentMiddleware = paymentMiddleware(
+        routes as Parameters<typeof paymentMiddleware>[0],
+        server,
+        undefined,
+        undefined,
+        false,
+      ) as unknown as (
+        req: Request,
+        res: Response,
+        next: NextFunction,
+      ) => void;
+      return true;
+    } catch (e) {
+      console.warn(
+        `[x402-middleware] payment middleware not ready: ${e instanceof Error ? e.message : e}`,
+      );
+      return false;
+    }
+  }
+
+  async function setupWithRetry(): Promise<void> {
+    let attempt = 0;
+    while (!activePaymentMiddleware && !stopped) {
+      attempt += 1;
+      if (await setupPaymentMiddleware()) {
+        console.log(`[x402-middleware] payment middleware active (attempt ${attempt})`);
+        return;
+      }
+      if (stopped) return;
+      console.warn(
+        `[x402-middleware] paid route FAILS CLOSED (503) until the facilitator is ` +
+          `reachable — retrying in ${RETRY_DELAY_MS / 1000}s (attempt ${attempt})`,
+      );
+      // unref() so a never-reachable facilitator never keeps the process alive
+      // (the route stays fail-closed; this just lets the host exit cleanly).
+      await new Promise<void>((resolve) => {
+        retryTimer = setTimeout(resolve, RETRY_DELAY_MS);
+        if (typeof retryTimer.unref === "function") retryTimer.unref();
+      });
+    }
+  }
+  // Non-blocking — facilitator trouble must not block process startup.
+  void setupWithRetry();
+
+  // ── the request handler ─────────────────────────────────────────────────────
+  // 1. payment gate: delegate to x402 when ready; 503 fail-closed when not.
+  // 2. on verified payment, proxy upstream + attach the receipt.
+  const baseHandler = (async (req: Request, res: Response, next: NextFunction) => {
+    // Only this handler's method is paid; other methods fall through.
+    if (req.method !== engine.cfg.method) return next();
+
+    if (!activePaymentMiddleware) {
+      // FAIL CLOSED — never serve paid data while the facilitator is unreachable.
+      res.status(503).json({
+        error: "payment_unavailable",
+        detail:
+          "x402 payment facilitator is not reachable yet — this paid resource is " +
+          "temporarily unavailable. Retry shortly.",
+      });
+      return;
+    }
+
+    // Run the x402 payment gate. If payment is missing/invalid it writes the 402
+    // challenge (or settlement error) and does NOT call next(). If valid, next()
+    // fires and we fulfill.
+    activePaymentMiddleware(req, res, () => {
+      void fulfillAndRespond(engine, req, res).catch((e) => {
+        if (!res.headersSent) {
+          res.status(502).json({
+            error: "fulfillment_failed",
+            detail: e instanceof Error ? e.message : String(e),
+          });
+        }
+      });
+    });
+  }) as RequestHandler;
+
+  const handler = baseHandler as unknown as TrustHandler;
+  handler.engine = engine;
+  handler.getScore = () => engine.getScore();
+  handler.attesterAddress = () => engine.attesterAddress();
+  handler.stop = () => {
+    stopped = true;
+    if (retryTimer) clearTimeout(retryTimer);
+  };
+  handler.manifestEntry = (resourceUrl: string) => {
+    if (!cfg.discovery?.list) return null;
+    return buildManifestEntry({
+      resourceUrl,
+      method: engine.cfg.method,
+      discovery: cfg.discovery,
+      priceModel: engine.cfg.price.model,
+      challengeAtomic: engine.cfg.price.challengeAtomic,
+      accepts: engine.buildAccepts(),
+      tier: engine.cfg.tier,
+      attester: engine.attesterAddress(),
+    });
+  };
+
+  return handler;
+}
+
+/** Proxy the upstream and write the bytes + X-BYTE-Attestation receipt. */
+async function fulfillAndRespond(
+  engine: TrustEngine,
+  req: Request,
+  res: Response,
+): Promise<void> {
+  // Forward the buyer's path+query so sub-paths reach the upstream. baseUrl is
+  // stripped by Express when mounted at a path; req.url is the remainder.
+  const pathAndQuery = req.url === "/" ? "" : req.url;
+
+  const headers: Record<string, string> = {};
+  if (engine.cfg.method === "POST") {
+    headers["content-type"] = "application/json";
+  }
+  const body =
+    engine.cfg.method === "POST" && req.body !== undefined
+      ? JSON.stringify(req.body)
+      : undefined;
+
+  const result = await engine.fulfill({ pathAndQuery, body, headers });
+
+  res.status(result.status).type(result.contentType);
+  if (result.receipt) {
+    res.setHeader("X-BYTE-Attestation", JSON.stringify(result.receipt));
+  }
+  res.send(result.body);
+}
+
+export type { TrustMiddlewareConfig } from "../core/types.js";

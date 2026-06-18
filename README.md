@@ -96,8 +96,11 @@ The buyer reads the `X-BYTE-Attestation` header, recomputes `keccak256(body)`, a
 import { verifyReceipt, parseReceiptHeader } from "@foreseal/gate";
 
 const res = await fetch(url, { /* with x402 payment */ });
-const body = await res.text();
-const receipt = parseReceiptHeader(res.headers.get("x-byte-attestation")!);
+// Raw bytes — verify works for ANY content type (binary, msgpack, non-UTF-8).
+// `res.text()` would re-encode as UTF-8 and false-refuse non-UTF-8 payloads.
+const body = new Uint8Array(await res.arrayBuffer());
+const receipt = parseReceiptHeader(res.headers.get("x-byte-attestation") ?? "");
+if (!receipt) throw new Error("missing or malformed receipt — do not act");
 
 const verdict = await verifyReceipt(body, receipt);
 if (!verdict.verified) throw new Error(`do not act: ${verdict.reason}`);

@@ -17,6 +17,7 @@ import {
   signerFromKey,
   verifyReceipt,
   parseReceiptHeader,
+  buildDomain,
   PAYLOAD_ATTESTATION_TYPES,
 } from "../src/core/index.js";
 
@@ -183,4 +184,79 @@ test("parseReceiptHeader returns null on bad JSON (never throws)", () => {
   assert.equal(parseReceiptHeader(""), null);
   const ok = parseReceiptHeader('{"publisher":"0xabc"}');
   assert.equal((ok as { publisher?: string } | null)?.publisher, "0xabc");
+});
+
+// Sign `body` under `domain` and return a wire receipt whose `domain` field is
+// set to `wireDomain` (defaults to the signing domain). Domains are derived from
+// buildDomain() so no consensus-domain-name literal is introduced in this file.
+async function forgeReceipt(
+  account: ReturnType<typeof privateKeyToAccount>,
+  body: string,
+  domain: { name: string; version: string; chainId: number; verifyingContract: `0x${string}` },
+  wireDomain = domain,
+) {
+  const bytes = new TextEncoder().encode(body);
+  const payloadHash = keccak256(bytes);
+  const payloadLength = bytes.length;
+  const deadline = Math.floor(Date.now() / 1000) + 300;
+  const signature = await account.signTypedData({
+    domain,
+    types: PAYLOAD_ATTESTATION_TYPES as never,
+    primaryType: "PayloadAttestation",
+    message: {
+      publisher: account.address,
+      payloadHash,
+      payloadLength: BigInt(payloadLength),
+      deadline: BigInt(deadline),
+    },
+  });
+  return {
+    alg: "EIP712-PayloadAttestation" as const,
+    domain: wireDomain,
+    publisher: account.address,
+    payloadHash,
+    payloadLength,
+    deadline,
+    signature,
+  };
+}
+
+test("consensus pin: recovery is pinned to canonical — a forked-domain sig whose WIRE domain echoes the forked signing domain still fails via signerMatch", async () => {
+  // This is the mutation-lock for the pin. The wire domain equals the (forked,
+  // chainId-1) signing domain, so a verifier that recovered under receipt.domain
+  // would get signerMatch=true. The pin recovers under canonical → signerMatch
+  // MUST be false. Mutating verify.ts recovery to `domain: receipt.domain` flips
+  // signerMatch to true and turns this RED.
+  const account = privateKeyToAccount(KEY);
+  const body = JSON.stringify({ asset: "ETH", price: 3200 });
+  const forked = { ...buildDomain(), chainId: 1 }; // name stays canonical; chain forked
+  const receipt = await forgeReceipt(account, body, forked); // wire domain = forked
+
+  const v = await verifyReceipt(body, receipt);
+  assert.equal(
+    v.signerMatch,
+    false,
+    "recovery is pinned to canonical, NOT the wire domain — a wire-trusting recovery would set this true",
+  );
+  assert.equal(v.verified, false, "a forked-domain receipt must NOT verify");
+});
+
+test("consensus pin: forked-domain sig with a CANONICAL wire domain (divergence check silent) still fails via signerMatch — the pin, not divergence, is the gate", async () => {
+  // Load-bearing case: the wire domain LIES that it is canonical, so
+  // receiptDomainDiverges does NOT fire (domainMismatch=false). Only the recovery
+  // pin rejects this — the forked-domain signature can't recover to the publisher
+  // under canonical → signerMatch=false → verified=false.
+  const account = privateKeyToAccount(KEY);
+  const body = JSON.stringify({ asset: "ETH", price: 3200 });
+  const forked = { ...buildDomain(), chainId: 1 };
+  const receipt = await forgeReceipt(account, body, forked, buildDomain()); // wire = canonical
+
+  const v = await verifyReceipt(body, receipt);
+  assert.equal(v.signerMatch, false, "recovery under canonical rejects the forked-domain signature");
+  assert.equal(v.verified, false, "the recovery pin, not the divergence check, is the gate here");
+  assert.doesNotMatch(
+    v.reason,
+    /forked domain/i,
+    "the divergence check did NOT fire (wire domain is canonical); signerMatch is the cause",
+  );
 });

@@ -17,6 +17,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import express from "express";
 import type { AddressInfo } from "node:net";
+import { keccak256 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { trustMiddleware } from "../src/express/index.js";
 import { verifyReceipt, parseReceiptHeader } from "../src/core/index.js";
@@ -77,6 +78,22 @@ function startFacilitator(
       }
       res.statusCode = 404;
       res.end("{}");
+    });
+    srv.listen(0, () => {
+      const port = (srv.address() as AddressInfo).port;
+      resolve({ url: `http://127.0.0.1:${port}`, close: () => srv.close() });
+    });
+  });
+}
+
+// ── a fake upstream that returns RAW binary bytes (non-UTF-8) ────────────────
+function startBinaryUpstream(
+  bytes: Uint8Array,
+): Promise<{ url: string; close: () => void }> {
+  return new Promise((resolve) => {
+    const srv = http.createServer((_req, res) => {
+      res.setHeader("content-type", "application/octet-stream");
+      res.end(Buffer.from(bytes));
     });
     srv.listen(0, () => {
       const port = (srv.address() as AddressInfo).port;
@@ -356,6 +373,56 @@ test("paid GET proxies upstream + returns a verifiable X-BYTE-Attestation", asyn
   assert.equal(score!.okCalls >= 1, true);
   assert.equal(score!.uptime > 0, true);
   assert.match(score!.note, /NOT a quality SLA/);
+
+  handler.stop();
+  up.close();
+  fac.close();
+  app.close();
+});
+
+test("paid GET over a BINARY (non-UTF-8) upstream → receipt verifies byte-for-byte", async () => {
+  // Bytes that are NOT valid UTF-8: a leading PNG magic + 0xff/0xfe/0x80/0xc0,
+  // which `.text()` would mangle into U+FFFD and corrupt before signing. The
+  // arrayBuffer() path must preserve them exactly so keccak256(body) matches.
+  const raw = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0xfe, 0x01, 0x80, 0xc0, 0x0d, 0x0a]);
+  const up = await startBinaryUpstream(raw);
+  const fac = await startFacilitator();
+  const handler = trustMiddleware({
+    upstream: up.url,
+    price: { perCallUsdc: "0.01" },
+    payTo: PAY_TO,
+    network: NETWORK,
+    facilitatorUrl: fac.url,
+    attestationKey: PPB_KEY,
+  });
+  const app = await startApp(handler);
+  await waitFor(async () => (await fetch(`${app.url}/wrapped/`)).status === 402);
+
+  const r = await paidGet(`${app.url}/wrapped/`);
+  assert.equal(r.status, 200, "paid GET must return the upstream bytes");
+
+  // The exact bytes must survive the proxy verbatim.
+  const received = new Uint8Array(await r.arrayBuffer());
+  assert.deepEqual(
+    Array.from(received),
+    Array.from(raw),
+    "binary bytes must survive the proxy byte-for-byte",
+  );
+
+  const receiptHeader = r.headers.get("x-byte-attestation");
+  assert.ok(receiptHeader, "paid 200 must carry X-BYTE-Attestation");
+  const receipt = parseReceiptHeader(receiptHeader!);
+
+  // The receipt hash is over the RAW bytes — not a re-encoded string.
+  assert.equal(
+    receipt.payloadHash.toLowerCase(),
+    keccak256(raw).toLowerCase(),
+    "receipt payloadHash must be keccak256 of the raw bytes",
+  );
+
+  // And the buyer-side verifier passes over the bytes actually received.
+  const verdict = await verifyReceipt(received, receipt);
+  assert.equal(verdict.verified, true, verdict.reason);
 
   handler.stop();
   up.close();

@@ -41,9 +41,12 @@ import { MemoryTelemetrySink } from "./telemetry.js";
 import { validateAgainstSchema } from "./schema.js";
 
 export interface FulfillResult {
-  /** The exact bytes to serve to the buyer (verbatim, never re-serialized). */
-  body: string;
-  /** Final HTTP status (200 on success; 502 on upstream/schema failure). */
+  /** The EXACT bytes to serve to the buyer — verbatim, never re-serialized and
+   *  never round-tripped through a string (which would corrupt non-UTF-8
+   *  payloads: protobuf/msgpack/gzip/images). keccak256(bodyBytes) === the
+   *  receipt's payloadHash, so the buyer's recompute matches byte-for-byte. */
+  bodyBytes: Uint8Array;
+  /** Final HTTP status (200 on success; upstream status / 502 on failure). */
   status: number;
   /** The receipt to set as X-BYTE-Attestation (null if attestation === 'off'
    *  or on a non-200). */
@@ -170,9 +173,7 @@ export class TrustEngine {
 
     const started = Date.now();
     let status = 502;
-    let body = "";
     let contentType = "application/json";
-    let ok = false;
 
     try {
       const controller = new AbortController();
@@ -188,20 +189,25 @@ export class TrustEngine {
       });
       clearTimeout(timer);
 
-      body = await upstream.text();
+      // Read the EXACT bytes — never `.text()`, which UTF-8-decodes and would
+      // corrupt protobuf/msgpack/gzip/image payloads before we sign+serve them.
+      const bodyBytes = new Uint8Array(await upstream.arrayBuffer());
       contentType = upstream.headers.get("content-type") ?? "application/json";
 
       if (!upstream.ok) {
         status = upstream.status;
-        return this.finish(started, status, body, contentType, false, null);
+        return this.finish(started, status, bodyBytes, contentType, false, null);
       }
 
       // Schema gate — fail closed, never sign/serve a non-conforming payload.
+      // Decode to a string ONLY for the JSON-schema check; the bytes we sign and
+      // serve stay the raw upstream bytes.
       if (this.cfg.schema) {
-        const v = validateAgainstSchema(body, this.cfg.schema);
+        const text = new TextDecoder().decode(bodyBytes);
+        const v = validateAgainstSchema(text, this.cfg.schema);
         if (!v.valid) {
           status = 502;
-          const errBody = JSON.stringify({
+          const errBody = encodeJson({
             error: "upstream_schema_violation",
             detail: v.errors,
           });
@@ -210,13 +216,14 @@ export class TrustEngine {
       }
 
       status = 200;
-      ok = true;
-      const receipt = this.producer ? await this.producer.signBody(body) : null;
-      return this.finish(started, status, body, contentType, ok, receipt);
+      const receipt = this.producer
+        ? await this.producer.signCanonicalBytes(bodyBytes)
+        : null;
+      return this.finish(started, status, bodyBytes, contentType, true, receipt);
     } catch (err) {
       status = 502;
       const detail = err instanceof Error ? err.message : String(err);
-      const errBody = JSON.stringify({ error: "upstream_unreachable", detail });
+      const errBody = encodeJson({ error: "upstream_unreachable", detail });
       return this.finish(started, status, errBody, "application/json", false, null);
     }
   }
@@ -224,23 +231,22 @@ export class TrustEngine {
   private finish(
     started: number,
     status: number,
-    body: string,
+    bodyBytes: Uint8Array,
     contentType: string,
     ok: boolean,
     receipt: ByteAttestation | null,
   ): FulfillResult {
-    const bytes = new TextEncoder().encode(body).length;
     const row: TelemetryRow = {
       ts: new Date().toISOString(),
       upstream: this.cfg.upstream,
       status,
       latencyMs: Date.now() - started,
-      bytes,
+      bytes: bodyBytes.length,
       ok,
       attested: receipt ? this.cfg.tier : "off",
     };
     this.sink.record(row);
-    return { body, status, receipt, contentType };
+    return { bodyBytes, status, receipt, contentType };
   }
 
   /** Off-rail metered price for a delivered payload (per-byte model). For the
@@ -293,4 +299,9 @@ function joinUrl(base: string, pathAndQuery: string): string {
   const b = base.replace(/\/$/, "");
   const p = pathAndQuery.startsWith("/") ? pathAndQuery : `/${pathAndQuery}`;
   return `${b}${p}`;
+}
+
+/** Serialize an error/JSON object to UTF-8 bytes for the (binary-uniform) body path. */
+function encodeJson(value: unknown): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify(value));
 }

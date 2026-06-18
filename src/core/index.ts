@@ -1,5 +1,5 @@
 /**
- * @payperbyte/x402-middleware/core — the framework-agnostic core.
+ * @foreseal/gate/core — the framework-agnostic core.
  *
  * Use this directly to build an adapter for a non-Express framework: instantiate
  * `TrustEngine`, gate it behind any x402 payment check, and call

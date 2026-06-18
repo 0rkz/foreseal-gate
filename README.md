@@ -1,4 +1,4 @@
-# @payperbyte/x402-middleware
+# @foreseal/gate
 
 **Drop-in Foreseal Gate.** Put it in front of any data endpoint and instantly get:
 
@@ -16,14 +16,14 @@ It generalizes the production PayPerByte x402 gateway. **No new contracts.** The
 ## Install
 
 ```bash
-npm i @payperbyte/x402-middleware express
+npm i @foreseal/gate express
 ```
 
 ## Quick start (Express)
 
 ```ts
 import express from "express";
-import { trustMiddleware } from "@payperbyte/x402-middleware";
+import { trustMiddleware } from "@foreseal/gate";
 
 const app = express();
 app.use(express.json()); // required for POST upstreams
@@ -93,7 +93,7 @@ trustMiddleware({
 The buyer reads the `X-BYTE-Attestation` header, recomputes `keccak256(body)`, and recovers the EIP-712 signer — then asserts the signer is the attester they trust:
 
 ```ts
-import { verifyReceipt, parseReceiptHeader } from "@payperbyte/x402-middleware";
+import { verifyReceipt, parseReceiptHeader } from "@foreseal/gate";
 
 const res = await fetch(url, { /* with x402 payment */ });
 const body = await res.text();
@@ -148,7 +148,7 @@ app.get("/.well-known/x402.json", (_req, res) => {
 Non-Express hosts can use the core directly: instantiate `TrustEngine`, gate it behind any x402 payment check, and call `engine.fulfill()` once payment is verified.
 
 ```ts
-import { TrustEngine } from "@payperbyte/x402-middleware/core";
+import { TrustEngine } from "@foreseal/gate/core";
 ```
 
 ## License

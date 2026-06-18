@@ -1,5 +1,5 @@
 /**
- * @payperbyte/x402-middleware — public + internal types.
+ * @foreseal/gate — public + internal types.
  *
  * The provider-facing `TrustMiddlewareConfig` is the spec's contract
  * (PHASE1_X402_TRUST_MIDDLEWARE_SPEC_2026-06-14.md §Config). Everything else is

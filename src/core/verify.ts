@@ -15,7 +15,7 @@
  *   - provenance tier → the provider's published key
  *
  * Shipped here so the middleware can self-verify in tests AND so a buyer can
- * `import { verifyReceipt } from "@payperbyte/x402-middleware"`. It is
+ * `import { verifyReceipt } from "@foreseal/gate"`. It is
  * intentionally interoperable with the existing verifiers — the recovered
  * signer is identical no matter which verifier checks it.
  */
@@ -26,8 +26,34 @@ import {
   type Hex,
   type Address,
 } from "viem";
-import type { ByteAttestation } from "./types.js";
-import { PAYLOAD_ATTESTATION_TYPES } from "./attestation.js";
+import type { AttestationDomain, ByteAttestation } from "./types.js";
+import { PAYLOAD_ATTESTATION_TYPES, buildDomain } from "./attestation.js";
+
+/**
+ * Whether a receipt's stated domain diverges from the consensus one. A receipt
+ * with NO domain is not flagged here — recovery (always under the consensus
+ * domain) is the real guarantee; this check only adds a precise reason when a
+ * PRESENT domain lies about chain/contract/version. The `name` is the
+ * consensus-critical "BYTE Library" literal.
+ */
+function receiptDomainDiverges(
+  domain: AttestationDomain | undefined,
+  canonical: AttestationDomain,
+): boolean {
+  if (!domain) return false;
+  return (
+    domain.name !== canonical.name ||
+    String(domain.version) !== String(canonical.version) ||
+    Number(domain.chainId) !== Number(canonical.chainId) ||
+    String(domain.verifyingContract).toLowerCase() !==
+      String(canonical.verifyingContract).toLowerCase()
+  );
+}
+
+function describeDomain(domain: AttestationDomain | undefined): string {
+  if (!domain) return "no domain";
+  return `name='${domain.name}', chainId=${domain.chainId}, verifyingContract=${domain.verifyingContract}`;
+}
 
 export interface ReceiptVerdict {
   /** true iff bytes are intact AND the signature recovered to the publisher. */
@@ -41,6 +67,9 @@ export interface ReceiptVerdict {
   recoveredSigner?: Address;
   /** Whether the recovered signer matches the receipt's `publisher` field. */
   signerMatch: boolean;
+  /** When `expectedAttester` was passed to {@link verifyReceipt}: whether the
+   *  recovered signer equals it. `undefined` if no expectedAttester was given. */
+  attesterMatch?: boolean;
   /** True if the receipt's deadline is in the past. */
   expired: boolean;
   reason: string;
@@ -59,19 +88,55 @@ function toBytes(received: Uint8Array | string): Uint8Array {
 export async function verifyReceipt(
   receivedBody: Uint8Array | string,
   receipt: ByteAttestation,
+  expectedAttester?: Address,
 ): Promise<ReceiptVerdict> {
   const recomputedHash = keccak256(toBytes(receivedBody)).toLowerCase() as Hex;
+
+  // Fail-closed on an empty / structurally-incomplete receipt — never throw on a
+  // missing field. The receipt arrives over an untrusted transport; a buyer must
+  // get verified=false, not a TypeError that crashes its request path.
+  if (
+    !receipt ||
+    typeof receipt.payloadHash !== "string" ||
+    typeof receipt.publisher !== "string" ||
+    typeof receipt.signature !== "string" ||
+    receipt.payloadLength == null ||
+    receipt.deadline == null
+  ) {
+    return {
+      verified: false,
+      recomputedHash,
+      hashMatch: false,
+      signerMatch: false,
+      expired: false,
+      reason:
+        "malformed or incomplete receipt (missing payloadHash/publisher/signature/payloadLength/deadline) — fail-closed",
+    };
+  }
+
   const hashMatch =
     recomputedHash === (receipt.payloadHash.toLowerCase() as Hex);
 
   const now = Math.floor(Date.now() / 1000);
   const expired = receipt.deadline > 0 && receipt.deadline < now;
 
+  // CONSENSUS-DOMAIN PIN. Recover under the locally-built "BYTE Library" domain,
+  // NOT the wire `receipt.domain` — the wire domain is attacker-supplied, and
+  // trusting it makes this buyer verifier strictly WEAKER than every deployed
+  // verifier (mcp-server verify.ts, on-chain DataStreamLib) and falsifies the
+  // interop claim. The consensus attestation domain is fixed at chainId 421614 /
+  // the r2 DataStreamLib regardless of where payment settles; a Gate deployed
+  // with an overridden attestation domain is non-interoperable by design and its
+  // receipts will (correctly) not verify here. We additionally reject a receipt
+  // whose PRESENT domain diverges, with a precise reason.
+  const canonical = buildDomain();
+  const domainMismatch = receiptDomainDiverges(receipt.domain, canonical);
+
   let recoveredSigner: Address | undefined;
   let signerMatch = false;
   try {
     recoveredSigner = await recoverTypedDataAddress({
-      domain: receipt.domain as {
+      domain: canonical as {
         name: string;
         version: string;
         chainId: number;
@@ -93,25 +158,50 @@ export async function verifyReceipt(
     signerMatch = false;
   }
 
-  const verified = hashMatch && signerMatch && !expired;
+  // When the buyer pins an expectedAttester, fold recoveredSigner===expectedAttester
+  // into the verdict. Absent it, attesterMatch is undefined and does NOT gate
+  // `verified` (preserving back-compat), but the reason is softened — the buyer
+  // has not pinned a trust root, so "safe to act" is not asserted.
+  const attesterMatch =
+    expectedAttester == null
+      ? undefined
+      : recoveredSigner?.toLowerCase() === expectedAttester.toLowerCase();
+
+  const verified =
+    hashMatch && signerMatch && !expired && !domainMismatch && attesterMatch !== false;
   return {
     verified,
     recomputedHash,
     hashMatch,
     recoveredSigner,
     signerMatch,
+    attesterMatch,
     expired,
     reason: verified
-      ? "bytes match the receipt hash and the signature recovered to the named signer — safe to act (now assert the signer is the attester you trust)"
-      : !hashMatch
-        ? "HASH MISMATCH — received bytes are NOT what was attested; do not act"
-        : !signerMatch
-          ? "signature did not recover to the receipt's publisher; do not act"
-          : "receipt deadline has passed (expired); re-fetch before acting",
+      ? `bytes match the receipt hash and the signature recovered to the named signer under the consensus BYTE Library domain — ${
+          expectedAttester != null
+            ? "and the signer is the expected attester; safe to act"
+            : "no expectedAttester was pinned, so assert the recovered signer is an attester you trust before acting"
+        }`
+      : domainMismatch
+        ? `receipt domain is not the consensus BYTE Library domain (got ${describeDomain(receipt.domain)}; expected chainId ${canonical.chainId} / ${canonical.verifyingContract}) — refusing to verify under a forked domain`
+        : !hashMatch
+          ? "HASH MISMATCH — received bytes are NOT what was attested; do not act"
+          : !signerMatch
+            ? "signature did not recover to the receipt's publisher under the consensus domain; do not act"
+            : expired
+              ? "receipt deadline has passed (expired); re-fetch before acting"
+              : `the signature recovered to the receipt's publisher under the consensus domain, but that signer is not the expected attester (${expectedAttester}) — do not act`,
   };
 }
 
-/** Parse the X-BYTE-Attestation header value into a ByteAttestation. */
-export function parseReceiptHeader(headerValue: string): ByteAttestation {
-  return JSON.parse(headerValue) as ByteAttestation;
+/** Parse the X-BYTE-Attestation header value into a ByteAttestation, or `null`
+ *  if it is absent / not valid JSON. NEVER throws — a buyer must fail closed on a
+ *  malformed receipt header, not crash its request path. */
+export function parseReceiptHeader(headerValue: string): ByteAttestation | null {
+  try {
+    return JSON.parse(headerValue) as ByteAttestation;
+  } catch {
+    return null;
+  }
 }

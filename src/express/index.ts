@@ -1,7 +1,7 @@
 /**
- * @payperbyte/x402-middleware/express — the drop-in Express middleware.
+ * @foreseal/gate/express — the drop-in Express middleware.
  *
- *   import { trustMiddleware } from "@payperbyte/x402-middleware/express";
+ *   import { trustMiddleware } from "@foreseal/gate/express";
  *   app.use(express.json());
  *   app.use(trustMiddleware({
  *     upstream: "https://my-api.internal/quote",
@@ -96,6 +96,43 @@ function assertSupportedKinds(
       `facilitator supported-kinds mismatch — paid route has no matching settlement kind: ${missing.join("; ")}`,
     );
   }
+}
+
+/** The minimal Response surface {@link onPaymentGateNext} touches — so the
+ *  fail-closed guard is unit-testable against PRODUCTION code, not a copy. The
+ *  Express `Response` satisfies this structurally. */
+export interface GateResponse {
+  headersSent: boolean;
+  status(code: number): { json(body: unknown): unknown };
+}
+
+/**
+ * The payment-gate `next()` callback decision, factored out so the fail-closed
+ * behaviour is regression-testable directly.
+ *
+ * FAIL CLOSED on next(error): the x402 adapter routes a request-time throw (e.g.
+ * a per-request requirement-build failure) to `next(error)`; our `next` IS the
+ * fulfillment path, so an unchecked error arg would serve the paid upstream
+ * FREE. Treat ANY truthy error as "payment not verified" → 503, and run the
+ * fulfillment path ONLY when there is no error. (Same leak class
+ * assertSupportedKinds closes at startup; this closes it per-request.)
+ */
+export function onPaymentGateNext(
+  err: unknown,
+  res: GateResponse,
+  onVerified: () => void,
+): void {
+  if (err) {
+    if (!res.headersSent) {
+      res.status(503).json({
+        error: "payment_unavailable",
+        detail:
+          "payment could not be verified for this request — failing closed.",
+      });
+    }
+    return;
+  }
+  onVerified();
 }
 
 export function trustMiddleware(cfg: TrustMiddlewareConfig): TrustHandler {
@@ -232,17 +269,19 @@ export function trustMiddleware(cfg: TrustMiddlewareConfig): TrustHandler {
 
     // Run the x402 payment gate. If payment is missing/invalid it writes the 402
     // challenge (or settlement error) and does NOT call next(). If valid, next()
-    // fires and we fulfill.
-    activePaymentMiddleware(req, res, () => {
-      void fulfillAndRespond(engine, req, res).catch((e) => {
-        if (!res.headersSent) {
-          res.status(502).json({
-            error: "fulfillment_failed",
-            detail: e instanceof Error ? e.message : String(e),
-          });
-        }
-      });
-    });
+    // fires (with NO error arg) and we fulfill.
+    activePaymentMiddleware(req, res, (err?: unknown) =>
+      onPaymentGateNext(err, res, () => {
+        void fulfillAndRespond(engine, req, res).catch((e) => {
+          if (!res.headersSent) {
+            res.status(502).json({
+              error: "fulfillment_failed",
+              detail: e instanceof Error ? e.message : String(e),
+            });
+          }
+        });
+      }),
+    );
   }) as RequestHandler;
 
   const handler = baseHandler as unknown as TrustHandler;
@@ -295,7 +334,10 @@ async function fulfillAndRespond(
   if (result.receipt) {
     res.setHeader("X-BYTE-Attestation", JSON.stringify(result.receipt));
   }
-  res.send(result.body);
+  // Serve the EXACT bytes the engine read+signed (Buffer, not a re-encoded
+  // string) so the buyer's keccak256(body) matches the receipt for ANY content
+  // type, not just UTF-8 JSON.
+  res.send(Buffer.from(result.bodyBytes));
 }
 
 export type { TrustMiddlewareConfig } from "../core/types.js";

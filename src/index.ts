@@ -1,12 +1,12 @@
 /**
- * @payperbyte/x402-middleware
+ * @foreseal/gate
  *
  * Drop-in x402 Trust Middleware — front any data endpoint with USDC pay-per-call,
  * an EIP-712 verify-before-act receipt (X-BYTE-Attestation), delivery telemetry,
  * and optional discovery. Generalizes the PayPerByte x402 gateway. No new
  * contracts (Phase 1).
  *
- *   import { trustMiddleware } from "@payperbyte/x402-middleware";
+ *   import { trustMiddleware } from "@foreseal/gate";
  *
  * The receipt this emits is verifiable by the existing PayPerByte verifiers
  * (mcp-server verify.ts, sdk verify.ts, the on-chain DataStreamLib) AND by the

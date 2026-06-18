@@ -1,7 +1,7 @@
 {
-  "name": "@payperbyte/x402-middleware",
+  "name": "@foreseal/gate",
   "version": "0.1.0",
-  "description": "Drop-in x402 Trust Middleware — front any data endpoint with USDC pay-per-call, an EIP-712 verify-before-act receipt (X-BYTE-Attestation), and delivery telemetry. Generalizes the PayPerByte x402 gateway. No new contracts.",
+  "description": "ForeSeal Gate — drop-in x402 Trust Middleware — front any data endpoint with USDC pay-per-call, an EIP-712 verify-before-act receipt (X-BYTE-Attestation), and delivery telemetry. Generalizes the PayPerByte x402 gateway. No new contracts.",
   "license": "MIT",
   "type": "module",
   "main": "dist/index.js",
@@ -29,6 +29,7 @@
     "build": "tsc",
     "test": "node --import tsx --test test/*.test.ts",
     "test:attestation": "tsx test/attestation.test.ts",
+    "demo": "node --import tsx examples/verify-before-act-demo.ts",
     "typecheck": "tsc --noEmit"
   },
   "keywords": [
@@ -40,7 +41,8 @@
     "attestation",
     "eip-712",
     "ai-agents",
-    "payperbyte"
+    "foreseal",
+    "gate"
   ],
   "peerDependencies": {
     "express": "^4.21.0"

@@ -102,13 +102,10 @@ const body = new Uint8Array(await res.arrayBuffer());
 const receipt = parseReceiptHeader(res.headers.get("x-byte-attestation") ?? "");
 if (!receipt) throw new Error("missing or malformed receipt — do not act");
 
-const verdict = await verifyReceipt(body, receipt);
+// Pass the attester you trust (from the discovery manifest): verifyReceipt folds
+// recoveredSigner === EXPECTED_ATTESTER into the verdict, so `verified` ⇒ safe to act.
+const verdict = await verifyReceipt(body, receipt, EXPECTED_ATTESTER);
 if (!verdict.verified) throw new Error(`do not act: ${verdict.reason}`);
-
-// leg 3: assert the signer is who you expect (from the discovery manifest)
-if (verdict.recoveredSigner!.toLowerCase() !== EXPECTED_ATTESTER.toLowerCase()) {
-  throw new Error("unexpected signer — do not act");
-}
 // safe to act on `body`
 ```
 

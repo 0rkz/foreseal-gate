@@ -77,6 +77,14 @@ export class TrustEngine {
   private readonly producer: AttestationProducer | null;
   private readonly sink: TelemetrySink;
   private readonly memorySink: MemoryTelemetrySink | null;
+  /** Pinned upstream origin (scheme://host:port). The fulfill-time same-origin
+   *  check refuses to fetch — or attest — anything off this origin. */
+  private readonly upstreamOrigin: string;
+  /** Pinned upstream path prefix (no trailing slash; "" = bare host). The
+   *  fulfill-time check refuses any buyer path that escapes this prefix (e.g.
+   *  `/../admin`), so the receipt can only ever cover the configured endpoint
+   *  subtree — never an adjacent path on the same trusted host. */
+  private readonly upstreamBasePath: string;
 
   constructor(raw: TrustMiddlewareConfig) {
     const caip2 = resolveNetwork(raw.network);
@@ -87,6 +95,14 @@ export class TrustEngine {
         `[x402-middleware] no USDC address for network ${caip2} — pass usdcAddress explicitly`,
       );
     }
+
+    // SSRF guard (1/3): require an http(s) upstream and pin its origin + path
+    // prefix. Rejects file:/data:/ftp:/etc. and malformed URLs at construction
+    // time, before any request can turn a misconfigured upstream into a
+    // non-HTTP fetch.
+    const upstreamUrl = assertHttpUpstream(raw.upstream);
+    this.upstreamOrigin = upstreamUrl.origin;
+    this.upstreamBasePath = upstreamUrl.pathname.replace(/\/+$/, ""); // "" = bare host
 
     const tier: AttestationTier = raw.attestation ?? "delivery";
     this.cfg = {
@@ -175,26 +191,101 @@ export class TrustEngine {
     let status = 502;
     let contentType = "application/json";
 
+    // SSRF guard (2/3): the resolved target MUST stay on the pinned upstream
+    // origin AND under its configured path prefix. The buyer controls
+    // pathAndQuery; this proves they cannot steer the server-side fetch to a
+    // different host/port, NOR traverse (`/../admin`) to an adjacent path on the
+    // same trusted host — so we never fetch or attest anything outside the
+    // configured endpoint subtree. `new URL()` normalizes `..` BEFORE the check,
+    // so traversal is resolved away then compared against the pin.
+    let target: URL;
+    try {
+      target = new URL(url);
+    } catch {
+      return this.finish(
+        started, 502,
+        encodeJson({ error: "invalid_upstream_url", detail: url }),
+        "application/json", false, null,
+      );
+    }
+    if (target.origin !== this.upstreamOrigin) {
+      return this.finish(
+        started, 502,
+        encodeJson({
+          error: "upstream_origin_mismatch",
+          detail: `refusing to fetch ${target.origin}; pinned to ${this.upstreamOrigin}`,
+        }),
+        "application/json", false, null,
+      );
+    }
+    // Path-prefix pin. "" base = bare host → whole host is the configured surface
+    // (allow all). Otherwise the target path must be the base or a sub-path of it.
+    if (
+      this.upstreamBasePath !== "" &&
+      target.pathname !== this.upstreamBasePath &&
+      !target.pathname.startsWith(this.upstreamBasePath + "/")
+    ) {
+      return this.finish(
+        started, 502,
+        encodeJson({
+          error: "upstream_path_escape",
+          detail: `refusing to fetch ${target.pathname}; pinned under ${this.upstreamBasePath}`,
+        }),
+        "application/json", false, null,
+      );
+    }
+
     try {
       const controller = new AbortController();
       const timer = setTimeout(
         () => controller.abort(),
         this.cfg.upstreamTimeoutMs,
       );
-      const upstream = await fetch(url, {
+      const upstream = await fetch(target, {
         method: this.cfg.method,
         headers: opts.headers,
         body: this.cfg.method === "POST" ? (opts.body ?? "") : undefined,
         signal: controller.signal,
+        // SSRF guard (3/3): never auto-follow redirects. A compromised or
+        // input-reflecting upstream could 30x the server-side fetch into the
+        // cloud-metadata endpoint or an internal host — and following it would
+        // also attest bytes from an unpinned origin. Treat redirects as failure.
+        redirect: "manual",
       });
       clearTimeout(timer);
+
+      // A redirect is blocked: we never follow it and never serve/sign its body.
+      // NOTE on runtimes: Node/undici with redirect:"manual" returns the RAW 3xx
+      // (type:"basic", real status e.g. 302) — so the status check below is the
+      // load-bearing SSRF guard here; the opaqueredirect check is browser/
+      // service-worker parity only. Do NOT remove the status check. We block only
+      // the Location-bearing redirect codes (301/302/303/307/308): a 304 Not
+      // Modified / 300 / 305 / 306 is not a redirect pivot and falls through to
+      // the non-200 path below (real status, no receipt).
+      if (
+        upstream.type === "opaqueredirect" ||
+        REDIRECT_STATUSES.has(upstream.status)
+      ) {
+        return this.finish(
+          started, 502,
+          encodeJson({
+            error: "upstream_redirect_blocked",
+            detail: `upstream attempted a ${upstream.status || "redirect"}; refusing to follow (SSRF guard)`,
+          }),
+          "application/json", false, null,
+        );
+      }
 
       // Read the EXACT bytes — never `.text()`, which UTF-8-decodes and would
       // corrupt protobuf/msgpack/gzip/image payloads before we sign+serve them.
       const bodyBytes = new Uint8Array(await upstream.arrayBuffer());
       contentType = upstream.headers.get("content-type") ?? "application/json";
 
-      if (!upstream.ok) {
+      // A receipt attests "the upstream returned EXACTLY this, with a 200".
+      // Require an exact 200 — never a 2xx-non-200 (204/201/206) rewritten to a
+      // signed 200. Any non-200 returns its REAL status with NO receipt, so a
+      // signed 200 always means a genuine upstream 200.
+      if (upstream.status !== 200) {
         status = upstream.status;
         return this.finish(started, status, bodyBytes, contentType, false, null);
       }
@@ -299,6 +390,31 @@ function joinUrl(base: string, pathAndQuery: string): string {
   const b = base.replace(/\/$/, "");
   const p = pathAndQuery.startsWith("/") ? pathAndQuery : `/${pathAndQuery}`;
   return `${b}${p}`;
+}
+
+/** Location-bearing HTTP redirect statuses under redirect:"manual". 304/300/305/
+ *  306 are intentionally excluded — they are not redirect pivots. */
+const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
+
+/** SSRF guard: require an http(s) upstream URL. Rejects file:/data:/ftp:/etc.
+ *  and malformed URLs at construction time so a misconfigured upstream can never
+ *  become a non-HTTP fetch at request time. Returns the parsed URL so the caller
+ *  can pin its origin. */
+function assertHttpUpstream(raw: string): URL {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new Error(
+      `[x402-middleware] invalid upstream URL: ${JSON.stringify(raw)}`,
+    );
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new Error(
+      `[x402-middleware] upstream must be http(s), got ${u.protocol} — ${raw}`,
+    );
+  }
+  return u;
 }
 
 /** Serialize an error/JSON object to UTF-8 bytes for the (binary-uniform) body path. */

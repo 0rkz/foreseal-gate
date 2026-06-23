@@ -331,7 +331,12 @@ async function fulfillAndRespond(
   const result = await engine.fulfill({ pathAndQuery, body, headers });
 
   res.status(result.status).type(result.contentType);
-  if (result.receipt) {
+  // 200-ONLY receipt gate: the X-BYTE-Attestation header rides ONLY on a 200.
+  // engine.fulfill already nulls the receipt on every non-200 path; this is the
+  // explicit, regression-proof restatement of that invariant at the wire — a
+  // signed receipt must NEVER be attached to an error / non-200 body, even if a
+  // future engine change were to return one.
+  if (result.status === 200 && result.receipt) {
     res.setHeader("X-BYTE-Attestation", JSON.stringify(result.receipt));
   }
   // Serve the EXACT bytes the engine read+signed (Buffer, not a re-encoded

@@ -20,7 +20,7 @@ import type { AddressInfo } from "node:net";
 import { keccak256 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { trustMiddleware } from "../src/express/index.js";
-import { verifyReceipt, parseReceiptHeader } from "../src/core/index.js";
+import { verifyReceipt, parseReceiptHeader, TrustEngine } from "../src/core/index.js";
 
 const PPB_KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
 const PAY_TO = "0x07B8C1D531958A3193eA527aea52A9f26bcfE91B" as const;
@@ -94,6 +94,23 @@ function startBinaryUpstream(
     const srv = http.createServer((_req, res) => {
       res.setHeader("content-type", "application/octet-stream");
       res.end(Buffer.from(bytes));
+    });
+    srv.listen(0, () => {
+      const port = (srv.address() as AddressInfo).port;
+      resolve({ url: `http://127.0.0.1:${port}`, close: () => srv.close() });
+    });
+  });
+}
+
+// ── a fake upstream that 302-redirects (the SSRF redirect pivot) ─────────────
+function startRedirectUpstream(
+  location: string,
+): Promise<{ url: string; close: () => void }> {
+  return new Promise((resolve) => {
+    const srv = http.createServer((_req, res) => {
+      res.statusCode = 302;
+      res.setHeader("location", location);
+      res.end();
     });
     srv.listen(0, () => {
       const port = (srv.address() as AddressInfo).port;
@@ -461,6 +478,124 @@ test("schema violation → fail closed (502), no receipt", async () => {
   up.close();
   fac.close();
   app.close();
+});
+
+test("SSRF: upstream redirect is BLOCKED (502), never followed, no receipt", async () => {
+  // The upstream tries to 302 the server-side fetch to the cloud-metadata
+  // endpoint — the classic SSRF pivot. The gate must refuse to follow it, fail
+  // closed (502 upstream_redirect_blocked), and attach NO receipt (the 200-only
+  // gate holds on the non-200).
+  const up = await startRedirectUpstream("http://169.254.169.254/latest/meta-data/");
+  const fac = await startFacilitator();
+  const handler = trustMiddleware({
+    upstream: up.url,
+    price: { perCallUsdc: "0.01" },
+    payTo: PAY_TO,
+    network: NETWORK,
+    facilitatorUrl: fac.url,
+    attestationKey: PPB_KEY,
+  });
+  const app = await startApp(handler);
+  await waitFor(async () => (await fetch(`${app.url}/wrapped/`)).status === 402);
+
+  const r = await paidGet(`${app.url}/wrapped/`);
+  assert.equal(r.status, 502, "an upstream redirect must fail closed");
+  assert.equal(
+    r.headers.get("x-byte-attestation"),
+    null,
+    "no receipt on a blocked redirect (200-only gate)",
+  );
+  const body = await r.json();
+  assert.equal(body.error, "upstream_redirect_blocked");
+
+  handler.stop();
+  up.close();
+  fac.close();
+  app.close();
+});
+
+// ── engine-level guards (no payment gate needed — exercise fulfill() directly) ──
+function startStatusUpstream(
+  statusCode: number,
+  body: string,
+): Promise<{ url: string; close: () => void }> {
+  return new Promise((resolve) => {
+    const srv = http.createServer((_req, res) => {
+      res.statusCode = statusCode;
+      res.setHeader("content-type", "application/json");
+      res.end(body);
+    });
+    srv.listen(0, () => {
+      const port = (srv.address() as AddressInfo).port;
+      resolve({ url: `http://127.0.0.1:${port}`, close: () => srv.close() });
+    });
+  });
+}
+
+test("engine: only an exact upstream 200 yields a receipt (201/204 pass through, no receipt)", async () => {
+  for (const code of [200, 201, 204]) {
+    const up = await startStatusUpstream(code, code === 204 ? "" : JSON.stringify({ ok: code }));
+    const engine = new TrustEngine({
+      upstream: up.url,
+      price: { perCallUsdc: "0.01" },
+      payTo: PAY_TO,
+      network: NETWORK,
+      attestationKey: PPB_KEY,
+    });
+    const r = await engine.fulfill({});
+    assert.equal(r.status, code, `status must be the REAL upstream status ${code}`);
+    if (code === 200) {
+      assert.ok(r.receipt, "an exact 200 carries a receipt");
+    } else {
+      assert.equal(r.receipt, null, `${code} (2xx-non-200) must carry NO signed receipt`);
+    }
+    up.close();
+  }
+});
+
+test("engine: 304 is NOT a redirect (passes through, no receipt); 302 IS blocked", async () => {
+  const up304 = await startStatusUpstream(304, "");
+  const e1 = new TrustEngine({
+    upstream: up304.url, price: { perCallUsdc: "0.01" }, payTo: PAY_TO, network: NETWORK, attestationKey: PPB_KEY,
+  });
+  const r304 = await e1.fulfill({});
+  assert.equal(r304.status, 304, "304 must pass through with its real status, not be blocked as a redirect");
+  assert.equal(r304.receipt, null, "304 carries no receipt");
+  up304.close();
+
+  const up302 = await startRedirectUpstream("http://169.254.169.254/");
+  const e2 = new TrustEngine({
+    upstream: up302.url, price: { perCallUsdc: "0.01" }, payTo: PAY_TO, network: NETWORK, attestationKey: PPB_KEY,
+  });
+  const r302 = await e2.fulfill({});
+  assert.equal(r302.status, 502, "302 must be blocked");
+  assert.equal(r302.receipt, null, "a blocked redirect carries no receipt");
+  assert.equal(JSON.parse(Buffer.from(r302.bodyBytes).toString("utf8")).error, "upstream_redirect_blocked");
+  up302.close();
+});
+
+test("engine: buyer path cannot escape the configured upstream path prefix (SSRF path pin)", async () => {
+  const up = await startUpstream({ secret: "INTERNAL-ADJACENT-PATH" });
+  const engine = new TrustEngine({
+    upstream: `${up.url}/quote`, // pinned to the /quote subtree
+    price: { perCallUsdc: "0.01" },
+    payTo: PAY_TO,
+    network: NETWORK,
+    attestationKey: PPB_KEY,
+  });
+
+  // traversal ABOVE the pinned prefix → fail closed, no receipt, never fetched.
+  const escaped = await engine.fulfill({ pathAndQuery: "/../admin/keys" });
+  assert.equal(escaped.status, 502, "path traversal must fail closed");
+  assert.equal(escaped.receipt, null, "no receipt on a path escape");
+  assert.equal(JSON.parse(Buffer.from(escaped.bodyBytes).toString("utf8")).error, "upstream_path_escape");
+
+  // a sub-path UNDER the prefix is still allowed (sub-path forwarding works).
+  const ok = await engine.fulfill({ pathAndQuery: "/sub" });
+  assert.equal(ok.status, 200, "a sub-path under the pinned prefix is allowed");
+  assert.ok(ok.receipt, "an allowed sub-path carries a receipt");
+
+  up.close();
 });
 
 test("discovery.list → a manifest entry under the provider's name", async () => {

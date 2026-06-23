@@ -32,7 +32,8 @@
     "test": "node --import tsx --test test/*.test.ts",
     "test:attestation": "tsx test/attestation.test.ts",
     "demo": "node --import tsx examples/verify-before-act-demo.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run build && npm test"
   },
   "keywords": [
     "x402",

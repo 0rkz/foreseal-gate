@@ -1,10 +1,14 @@
 {
   "name": "@foreseal/gate",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "ForeSeal Gate — drop-in x402 Trust Middleware — front any data endpoint with USDC pay-per-call, an EIP-712 verify-before-act receipt (X-BYTE-Attestation), and delivery telemetry. Generalizes the PayPerByte x402 gateway. No new contracts.",
   "license": "MIT",
   "homepage": "https://payperbyte.io",
   "author": "0rkz (https://github.com/0rkz)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/0rkz/foreseal-gate.git"
+  },
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

@@ -253,6 +253,25 @@ export function trustMiddleware(cfg: TrustMiddlewareConfig): TrustHandler {
   // 1. payment gate: delegate to x402 when ready; 503 fail-closed when not.
   // 2. on verified payment, proxy upstream + attach the receipt.
   const baseHandler = (async (req: Request, res: Response, next: NextFunction) => {
+    // HEAD payment-bypass guard. Express maps HEAD→GET at the router, so a HEAD
+    // on a paid route would otherwise skip the payment gate (HEAD never equals
+    // the gated method, so the line below would next() it) yet still let an
+    // auto/downstream GET emit the X-BYTE-Attestation receipt + content-length
+    // for FREE. 405 HEAD on the gated route — a signed receipt is NEVER produced
+    // without payment. (OPTIONS / other verbs still fall through to the host app.)
+    if (req.method === "HEAD") {
+      if (!res.headersSent) {
+        res.setHeader("Allow", engine.cfg.method);
+        res.status(405).json({
+          error: "method_not_allowed",
+          detail:
+            "HEAD is not supported on this paid route — it would leak a signed " +
+            `receipt without payment. Use a paid ${engine.cfg.method}.`,
+        });
+      }
+      return;
+    }
+
     // Only this handler's method is paid; other methods fall through.
     if (req.method !== engine.cfg.method) return next();
 

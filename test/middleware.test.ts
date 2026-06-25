@@ -598,6 +598,32 @@ test("engine: buyer path cannot escape the configured upstream path prefix (SSRF
   up.close();
 });
 
+test("HEAD on a paid route → 405, NEVER a free signed receipt", async () => {
+  // Express maps HEAD→GET; without the guard a HEAD would skip the payment gate
+  // yet still emit the X-BYTE-Attestation receipt + content-length for free.
+  const up = await startUpstream({ secret: "MUST-NOT-LEAK" });
+  const fac = await startFacilitator();
+  const handler = trustMiddleware({
+    upstream: up.url,
+    price: { perCallUsdc: "0.01" },
+    payTo: PAY_TO,
+    network: NETWORK,
+    facilitatorUrl: fac.url,
+    attestationKey: PPB_KEY,
+  });
+  const app = await startApp(handler);
+
+  const r = await fetch(`${app.url}/wrapped/`, { method: "HEAD" });
+  assert.equal(r.status, 405, "HEAD on a paid route must be 405 (not a free 200)");
+  assert.equal(r.headers.get("x-byte-attestation"), null, "405 HEAD must NOT carry a signed receipt");
+  assert.equal(r.headers.get("allow"), "GET", "405 advertises the real paid method");
+
+  handler.stop();
+  up.close();
+  fac.close();
+  app.close();
+});
+
 test("discovery.list → a manifest entry under the provider's name", async () => {
   const up = await startUpstream({ ok: true });
   const handler = trustMiddleware({

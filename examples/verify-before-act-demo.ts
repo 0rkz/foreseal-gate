@@ -11,9 +11,18 @@
  *                  unpaid → 402 (the payment gate is real, data is never free),
  *                  paid   → 200 + an X-BYTE-Attestation receipt over the EXACT
  *                  bytes.
- *   BUYER  side  — Foreseal Kit's verify-before-act (`verifyReceipt`, the same
- *                  two-leg hash+signer check the Kit's `verify()` ships) decides
- *                  ACT vs REFUSE before trusting a single byte.
+ *   BUYER  side  — verify-before-act decides ACT vs REFUSE before trusting a
+ *                  single byte.
+ *
+ * IMPORTANT — this demo is an ILLUSTRATIVE POLICY WRAPPER, not the SDK decision.
+ * Its `verifyReceipt` requires the two-leg hash+signer check (which IS the shipped
+ * decision) AND additionally refuses on expiry and on a wire-domain that diverges
+ * from the consensus BYTE Library domain. The shipped @payperbyte/sdk decision
+ * (`verify()` / `verifyFromGatewayResponse`) is hash+signer recovered under the
+ * net-PINNED domain — there, expiry and the receipt's wire domain are ADVISORY (a
+ * rewritten wire domain is harmless because recovery uses the trusted domain, so
+ * scenario E below would ACT under the SDK). This demo is intentionally stricter
+ * to make the attacks visible; integrate against the SDK's decision, not this.
  *
  * Six scenarios — one happy path and five attacks, each ending in a visible
  * ACT ✅ / REFUSE ❌ an outsider can watch:
@@ -244,6 +253,14 @@ async function main() {
   await decide("   → buyer verifies the raw bytes", binReceived, binReceipt, trustedAttester);
 
   console.log(green("\n✓ verify-before-act demo complete — every attack ended in REFUSE; only intact, trusted bytes were ACTed on.\n"));
+  console.log(
+    dim(
+      "Note: the ACT/REFUSE above is THIS DEMO'S illustrative policy (hash+signer + expiry +\n" +
+        "consensus-domain pin) — NOT the SDK's decision. The shipped @payperbyte/sdk decision\n" +
+        "(verify / verifyFromGatewayResponse) is hash+signer recovered under the net-pinned domain;\n" +
+        "expiry and the receipt's wire domain are advisory there. Integrate against the SDK README.\n",
+    ),
+  );
 
   handler.stop();
   binHandler.stop();

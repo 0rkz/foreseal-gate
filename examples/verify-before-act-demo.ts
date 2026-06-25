@@ -14,15 +14,14 @@
  *   BUYER  side  — verify-before-act decides ACT vs REFUSE before trusting a
  *                  single byte.
  *
- * IMPORTANT — this demo is an ILLUSTRATIVE POLICY WRAPPER, not the SDK decision.
- * Its `verifyReceipt` requires the two-leg hash+signer check (which IS the shipped
- * decision) AND additionally refuses on expiry and on a wire-domain that diverges
- * from the consensus BYTE Library domain. The shipped @payperbyte/sdk decision
- * (`verify()` / `verifyFromGatewayResponse`) is hash+signer recovered under the
- * net-PINNED domain — there, expiry and the receipt's wire domain are ADVISORY (a
- * rewritten wire domain is harmless because recovery uses the trusted domain, so
- * scenario E below would ACT under the SDK). This demo is intentionally stricter
- * to make the attacks visible; integrate against the SDK's decision, not this.
+ * This demo's `verifyReceipt` and the shipped SDK now AGREE on the security legs:
+ * hash + signer (recovered under the net-PINNED domain) + refusal of a wire-domain
+ * that diverges from the consensus BYTE Library domain (scenario E below — the SDK's
+ * `verifyFromGatewayResponse` checks this too as of @payperbyte/sdk@0.1.5). The ONE
+ * remaining difference is expiry: this demo REFUSEs an expired receipt, while the
+ * SDK treats `expired` as ADVISORY (provenance is immutable — `verdict.expired` is
+ * surfaced for the caller to gate on). So A–F here match the SDK decision except
+ * that an expired-but-otherwise-valid receipt would be ACT+expired under the SDK.
  *
  * Six scenarios — one happy path and five attacks, each ending in a visible
  * ACT ✅ / REFUSE ❌ an outsider can watch:
@@ -255,10 +254,11 @@ async function main() {
   console.log(green("\n✓ verify-before-act demo complete — every attack ended in REFUSE; only intact, trusted bytes were ACTed on.\n"));
   console.log(
     dim(
-      "Note: the ACT/REFUSE above is THIS DEMO'S illustrative policy (hash+signer + expiry +\n" +
-        "consensus-domain pin) — NOT the SDK's decision. The shipped @payperbyte/sdk decision\n" +
-        "(verify / verifyFromGatewayResponse) is hash+signer recovered under the net-pinned domain;\n" +
-        "expiry and the receipt's wire domain are advisory there. Integrate against the SDK README.\n",
+      "Note: the ACT/REFUSE above matches the shipped @payperbyte/sdk decision\n" +
+        "(verify / verifyFromGatewayResponse: hash + signer under the net-pinned domain +\n" +
+        "consensus-domain refusal — scenario E) on every leg EXCEPT expiry: this demo REFUSEs an\n" +
+        "expired receipt, while the SDK treats `expired` as advisory (verdict.expired) for the\n" +
+        "caller to gate on. Integrate against the SDK README.\n",
     ),
   );
 

@@ -151,6 +151,10 @@ Non-Express hosts can use the core directly: instantiate `TrustEngine`, gate it 
 import { TrustEngine } from "@foreseal/gate/core";
 ```
 
+---
+
+**Want the pre-wired, deploy-ready kit?** Server + example upstream + offline verify demo + deploy guide — the integration afternoon, done. The packages here stay free MIT; the kit is the assembly + walkthrough. $39 → https://payperbyte.gumroad.com/l/nszyv
+
 ## License
 
 MIT © BYTEDev Inc.

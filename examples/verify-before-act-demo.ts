@@ -261,6 +261,14 @@ async function main() {
         "caller to gate on. Integrate against the SDK README.\n",
     ),
   );
+  // post-run pointers (3 lines, dim — where to go next)
+  console.log(
+    dim(
+      "Live feeds (x402, USDC on Base): https://x402.payperbyte.io/feeds\n" +
+        "Docs & packages (free, MIT): https://payperbyte.io\n" +
+        "Agent starter kit ($39, optional — the packages stay free): https://payperbyte.gumroad.com/l/pvykda\n",
+    ),
+  );
 
   handler.stop();
   binHandler.stop();

@@ -147,9 +147,6 @@ export async function verifyReceipt(
   const hashMatch =
     recomputedHash === (receipt.payloadHash.toLowerCase() as Hex);
 
-  const now = Math.floor(Date.now() / 1000);
-  const expired = receipt.deadline > 0 && receipt.deadline < now;
-
   // CONSENSUS-DOMAIN PIN. Recover under the locally-built "BYTE Library" domain,
   // NOT the wire `receipt.domain` — the wire domain is attacker-supplied, and
   // trusting it makes this buyer verifier strictly WEAKER than every deployed
@@ -160,11 +157,23 @@ export async function verifyReceipt(
   // receipts will (correctly) not verify here. We additionally reject a receipt
   // whose PRESENT domain diverges, with a precise reason.
   const canonical = buildDomain();
-  const domainMismatch = receiptDomainDiverges(receipt.domain, canonical);
 
+  // FAIL-CLOSED on a hand-built (non-JSON) receipt whose `deadline` or
+  // `domain` fields throw on read/coercion — a Symbol deadline, a
+  // valueOf()-that-throws deadline, a domain with a throwing getter, etc.
+  // The try is widened to cover those reads (not just recoverTypedDataAddress)
+  // so ANY of them throws into this SAME catch — never an uncaught error out
+  // of verifyReceipt. Not wire-reachable (JSON.parse can't produce a Symbol
+  // or a getter), but the module's contract is "never throws," full stop.
+  let expired = false;
+  let domainMismatch = false;
   let recoveredSigner: Address | undefined;
   let signerMatch = false;
   try {
+    const now = Math.floor(Date.now() / 1000);
+    expired = receipt.deadline > 0 && receipt.deadline < now;
+    domainMismatch = receiptDomainDiverges(receipt.domain, canonical);
+
     recoveredSigner = await recoverTypedDataAddress({
       domain: canonical as {
         name: string;
@@ -185,6 +194,9 @@ export async function verifyReceipt(
     signerMatch =
       recoveredSigner.toLowerCase() === receipt.publisher.toLowerCase();
   } catch {
+    // signerMatch=false alone forces verified=false below, regardless of
+    // what expired/domainMismatch ended up defaulting to (false) if the
+    // throw happened before they were (re)computed.
     signerMatch = false;
   }
 

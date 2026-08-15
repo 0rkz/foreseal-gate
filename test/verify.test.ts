@@ -134,6 +134,66 @@ test("hostile receivedBody (not string/Uint8Array) → verified=false, NEVER thr
   }
 });
 
+// ── hostile RECEIPT FIELDS (not the wire-JSON-parseable shape) — a hand-built
+// object can carry a Symbol/throwing-valueOf/throwing-getter where the parsed
+// X-BYTE-Attestation header never could. Not wire-reachable, but the module's
+// "never throws" contract is absolute — reaching the assert below at all
+// (the `await` doesn't reject) is the proof these don't throw. ────────────────
+
+test("hostile receipt.deadline (Symbol) → verified=false, NEVER throws", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY) });
+  const body = JSON.stringify({ ok: true, n: 1 });
+  const receipt = await producer.signBody(body);
+  const attester = producer.attesterAddress() as `0x${string}`;
+
+  // `receipt.deadline > 0` throws TypeError: Cannot convert a Symbol value to
+  // a number — this is the exact vector the widened try/catch now covers.
+  const hostile = { ...receipt, deadline: Symbol("evil") };
+  const v = await verifyReceipt(body, hostile as never, attester);
+  assert.equal(v.verified, false);
+});
+
+test("hostile receipt.deadline (throwing valueOf) → verified=false, NEVER throws", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY) });
+  const body = JSON.stringify({ ok: true, n: 1 });
+  const receipt = await producer.signBody(body);
+  const attester = producer.attesterAddress() as `0x${string}`;
+
+  const hostile = {
+    ...receipt,
+    deadline: {
+      valueOf() {
+        throw new Error("evil valueOf");
+      },
+    },
+  };
+  const v = await verifyReceipt(body, hostile as never, attester);
+  assert.equal(v.verified, false);
+});
+
+test("hostile receipt.domain (throwing getter) → verified=false, NEVER throws", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY) });
+  const body = JSON.stringify({ ok: true, n: 1 });
+  const receipt = await producer.signBody(body);
+  const attester = producer.attesterAddress() as `0x${string}`;
+
+  // receiptDomainDiverges reads domain.name first — a throwing getter there
+  // is the exact vector the widened try/catch now covers.
+  const hostile = {
+    ...receipt,
+    domain: {
+      get name() {
+        throw new Error("evil getter");
+      },
+      version: "1",
+      chainId: 421614,
+      verifyingContract: "0x44729bB148F46d8Db509E47b0453edc271e06e95",
+    },
+  };
+  const v = await verifyReceipt(body, hostile as never, attester);
+  assert.equal(v.verified, false);
+});
+
 test("positive control (Uint8Array body): a producer receipt verifies over raw bytes too", async () => {
   // Do-not-over-guard check: a REAL Uint8Array body must still verify.
   const producer = new AttestationProducer({ signer: signerFromKey(KEY) });

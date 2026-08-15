@@ -196,29 +196,31 @@ test("unpaid GET returns 402 with an x402 challenge", async () => {
   });
   const app = await startApp(handler);
 
-  // Poll: once the payment middleware is active, unpaid GET → 402.
-  let status = 0;
-  const got402 = await waitFor(async () => {
-    const r = await fetch(`${app.url}/wrapped/`);
-    status = r.status;
-    return status === 402;
-  });
-  assert.ok(got402, `expected 402 once active, last status ${status}`);
+  try {
+    // Poll: once the payment middleware is active, unpaid GET → 402.
+    let status = 0;
+    const got402 = await waitFor(async () => {
+      const r = await fetch(`${app.url}/wrapped/`);
+      status = r.status;
+      return status === 402;
+    });
+    assert.ok(got402, `expected 402 once active, last status ${status}`);
 
-  // x402 v2 carries the challenge in the PAYMENT-REQUIRED header (base64 JSON).
-  const challenge = await fetch(`${app.url}/wrapped/`);
-  const hdr = challenge.headers.get("payment-required");
-  assert.ok(hdr, "402 carries a PAYMENT-REQUIRED header");
-  const { accepts } = decodeChallenge(hdr!);
-  assert.ok(Array.isArray(accepts) && accepts.length >= 1, "challenge has accepts");
-  assert.equal(accepts[0].scheme, "exact");
-  assert.equal(accepts[0].network, NETWORK);
-  assert.equal(accepts[0].payTo, PAY_TO);
-
-  handler.stop();
-  up.close();
-  fac.close();
-  app.close();
+    // x402 v2 carries the challenge in the PAYMENT-REQUIRED header (base64 JSON).
+    const challenge = await fetch(`${app.url}/wrapped/`);
+    const hdr = challenge.headers.get("payment-required");
+    assert.ok(hdr, "402 carries a PAYMENT-REQUIRED header");
+    const { accepts } = decodeChallenge(hdr!);
+    assert.ok(Array.isArray(accepts) && accepts.length >= 1, "challenge has accepts");
+    assert.equal(accepts[0].scheme, "exact");
+    assert.equal(accepts[0].network, NETWORK);
+    assert.equal(accepts[0].payTo, PAY_TO);
+  } finally {
+    handler.stop();
+    up.close();
+    fac.close();
+    app.close();
+  }
 });
 
 test("facilitator unreachable → paid route FAILS CLOSED (503)", async () => {
@@ -234,17 +236,19 @@ test("facilitator unreachable → paid route FAILS CLOSED (503)", async () => {
   });
   const app = await startApp(handler);
 
-  const r = await fetch(`${app.url}/wrapped/`);
-  assert.equal(r.status, 503, "must fail closed when facilitator is down");
-  const body = await r.json();
-  assert.equal(body.error, "payment_unavailable");
+  try {
+    const r = await fetch(`${app.url}/wrapped/`);
+    assert.equal(r.status, 503, "must fail closed when facilitator is down");
+    const body = await r.json();
+    assert.equal(body.error, "payment_unavailable");
 
-  // and it must NEVER have proxied the upstream / served data
-  assert.notEqual(r.status, 200);
-
-  handler.stop();
-  up.close();
-  app.close();
+    // and it must NEVER have proxied the upstream / served data
+    assert.notEqual(r.status, 200);
+  } finally {
+    handler.stop();
+    up.close();
+    app.close();
+  }
 });
 
 // ── the fail-OPEN regression: a SUCCESSFUL handshake whose advertised
@@ -286,39 +290,41 @@ for (const { label, kinds } of MISMATCH_CASES) {
     });
     const app = await startApp(handler);
 
-    // Give the (succeeding) handshake + validation time to run. Because the
-    // supported-kinds don't match, the middleware must NEVER activate — the
-    // route stays fail-closed. Poll a while to prove it never flips to serving.
-    let leaked = false;
-    let last = 0;
-    await waitFor(async () => {
+    try {
+      // Give the (succeeding) handshake + validation time to run. Because the
+      // supported-kinds don't match, the middleware must NEVER activate — the
+      // route stays fail-closed. Poll a while to prove it never flips to serving.
+      let leaked = false;
+      let last = 0;
+      await waitFor(async () => {
+        const r = await fetch(`${app.url}/wrapped/`);
+        last = r.status;
+        const body = await r.text();
+        const att = r.headers.get("x-byte-attestation");
+        if (r.status === 200 && (att || body.includes("PAID-DATA-MUST-NOT-LEAK"))) {
+          leaked = true;
+          return true; // stop early, we've already failed
+        }
+        return false; // keep polling the full window
+      }, 2000);
+
+      assert.equal(leaked, false, `paid upstream LEAKED FREE on a ${label} handshake`);
+
+      // And the steady-state must be a fail-closed 503 (not a 200, not a 402 —
+      // there is no settlement kind, so a 402 challenge would be a lie).
       const r = await fetch(`${app.url}/wrapped/`);
-      last = r.status;
       const body = await r.text();
-      const att = r.headers.get("x-byte-attestation");
-      if (r.status === 200 && (att || body.includes("PAID-DATA-MUST-NOT-LEAK"))) {
-        leaked = true;
-        return true; // stop early, we've already failed
-      }
-      return false; // keep polling the full window
-    }, 2000);
-
-    assert.equal(leaked, false, `paid upstream LEAKED FREE on a ${label} handshake`);
-
-    // And the steady-state must be a fail-closed 503 (not a 200, not a 402 —
-    // there is no settlement kind, so a 402 challenge would be a lie).
-    const r = await fetch(`${app.url}/wrapped/`);
-    const body = await r.text();
-    assert.equal(r.status, 503, `expected fail-closed 503, got ${r.status} (last poll ${last})`);
-    assert.equal(r.headers.get("x-byte-attestation"), null, "no receipt on a fail-closed route");
-    assert.ok(!body.includes("PAID-DATA-MUST-NOT-LEAK"), "fail-closed body must not carry upstream data");
-    const json = JSON.parse(body);
-    assert.equal(json.error, "payment_unavailable");
-
-    handler.stop();
-    up.close();
-    fac.close();
-    app.close();
+      assert.equal(r.status, 503, `expected fail-closed 503, got ${r.status} (last poll ${last})`);
+      assert.equal(r.headers.get("x-byte-attestation"), null, "no receipt on a fail-closed route");
+      assert.ok(!body.includes("PAID-DATA-MUST-NOT-LEAK"), "fail-closed body must not carry upstream data");
+      const json = JSON.parse(body);
+      assert.equal(json.error, "payment_unavailable");
+    } finally {
+      handler.stop();
+      up.close();
+      fac.close();
+      app.close();
+    }
   });
 }
 
@@ -337,17 +343,19 @@ test("matched supported-kinds → unpaid GET is 402 (NOT 503), gate is active", 
   });
   const app = await startApp(handler);
 
-  let status = 0;
-  const got402 = await waitFor(async () => {
-    status = (await fetch(`${app.url}/wrapped/`)).status;
-    return status === 402;
-  });
-  assert.ok(got402, `matched kinds must activate → 402, last status ${status}`);
-
-  handler.stop();
-  up.close();
-  fac.close();
-  app.close();
+  try {
+    let status = 0;
+    const got402 = await waitFor(async () => {
+      status = (await fetch(`${app.url}/wrapped/`)).status;
+      return status === 402;
+    });
+    assert.ok(got402, `matched kinds must activate → 402, last status ${status}`);
+  } finally {
+    handler.stop();
+    up.close();
+    fac.close();
+    app.close();
+  }
 });
 
 test("paid GET proxies upstream + returns a verifiable X-BYTE-Attestation", async () => {
@@ -364,37 +372,41 @@ test("paid GET proxies upstream + returns a verifiable X-BYTE-Attestation", asyn
   });
   const app = await startApp(handler);
 
-  // wait for payment middleware active
-  await waitFor(async () => (await fetch(`${app.url}/wrapped/`)).status === 402);
+  try {
+    // wait for payment middleware active
+    await waitFor(async () => (await fetch(`${app.url}/wrapped/`)).status === 402);
 
-  // a paid request: forge a valid v2 payment from the route's own 402 challenge.
-  const r = await paidGet(`${app.url}/wrapped/`);
-  assert.equal(r.status, 200, "paid GET must return the upstream bytes");
+    // a paid request: forge a valid v2 payment from the route's own 402 challenge.
+    const r = await paidGet(`${app.url}/wrapped/`);
+    assert.equal(r.status, 200, "paid GET must return the upstream bytes");
 
-  const text = await r.text();
-  const receiptHeader = r.headers.get("x-byte-attestation");
-  assert.ok(receiptHeader, "paid 200 must carry X-BYTE-Attestation");
+    const text = await r.text();
+    const receiptHeader = r.headers.get("x-byte-attestation");
+    assert.ok(receiptHeader, "paid 200 must carry X-BYTE-Attestation");
 
-  const receipt = parseReceiptHeader(receiptHeader!);
-  const verdict = await verifyReceipt(text, receipt);
-  assert.equal(verdict.verified, true, verdict.reason);
+    const receipt = parseReceiptHeader(receiptHeader!);
+    // recovered signer === the PPB attester (delivery tier); FAIL-CLOSED means
+    // verified=true requires this expected attester to be pinned.
+    const expected = privateKeyToAccount(PPB_KEY).address;
+    const verdict = await verifyReceipt(text, receipt, expected);
+    assert.equal(verdict.verified, true, verdict.reason);
+    assert.equal(verdict.recoveredSigner?.toLowerCase(), expected.toLowerCase());
+    assert.equal(handler.attesterAddress()?.toLowerCase(), expected.toLowerCase());
 
-  // recovered signer === the PPB attester (delivery tier)
-  const expected = privateKeyToAccount(PPB_KEY).address.toLowerCase();
-  assert.equal(verdict.recoveredSigner?.toLowerCase(), expected);
-  assert.equal(handler.attesterAddress()?.toLowerCase(), expected);
-
-  // telemetry recorded + score reads back
-  const score = handler.getScore();
-  assert.ok(score && score.calls >= 1);
-  assert.equal(score!.okCalls >= 1, true);
-  assert.equal(score!.uptime > 0, true);
-  assert.match(score!.note, /NOT a quality SLA/);
-
-  handler.stop();
-  up.close();
-  fac.close();
-  app.close();
+    // telemetry recorded + score reads back
+    const score = handler.getScore();
+    assert.ok(score && score.calls >= 1);
+    assert.equal(score!.okCalls >= 1, true);
+    assert.equal(score!.uptime > 0, true);
+    assert.match(score!.note, /NOT a quality SLA/);
+  } finally {
+    // Unconditional teardown — a failed assertion above must not leak the
+    // listening servers (they keep the event loop alive and hang the suite).
+    handler.stop();
+    up.close();
+    fac.close();
+    app.close();
+  }
 });
 
 test("paid GET over a BINARY (non-UTF-8) upstream → receipt verifies byte-for-byte", async () => {
@@ -413,38 +425,44 @@ test("paid GET over a BINARY (non-UTF-8) upstream → receipt verifies byte-for-
     attestationKey: PPB_KEY,
   });
   const app = await startApp(handler);
-  await waitFor(async () => (await fetch(`${app.url}/wrapped/`)).status === 402);
+  try {
+    await waitFor(async () => (await fetch(`${app.url}/wrapped/`)).status === 402);
 
-  const r = await paidGet(`${app.url}/wrapped/`);
-  assert.equal(r.status, 200, "paid GET must return the upstream bytes");
+    const r = await paidGet(`${app.url}/wrapped/`);
+    assert.equal(r.status, 200, "paid GET must return the upstream bytes");
 
-  // The exact bytes must survive the proxy verbatim.
-  const received = new Uint8Array(await r.arrayBuffer());
-  assert.deepEqual(
-    Array.from(received),
-    Array.from(raw),
-    "binary bytes must survive the proxy byte-for-byte",
-  );
+    // The exact bytes must survive the proxy verbatim.
+    const received = new Uint8Array(await r.arrayBuffer());
+    assert.deepEqual(
+      Array.from(received),
+      Array.from(raw),
+      "binary bytes must survive the proxy byte-for-byte",
+    );
 
-  const receiptHeader = r.headers.get("x-byte-attestation");
-  assert.ok(receiptHeader, "paid 200 must carry X-BYTE-Attestation");
-  const receipt = parseReceiptHeader(receiptHeader!);
+    const receiptHeader = r.headers.get("x-byte-attestation");
+    assert.ok(receiptHeader, "paid 200 must carry X-BYTE-Attestation");
+    const receipt = parseReceiptHeader(receiptHeader!);
 
-  // The receipt hash is over the RAW bytes — not a re-encoded string.
-  assert.equal(
-    receipt.payloadHash.toLowerCase(),
-    keccak256(raw).toLowerCase(),
-    "receipt payloadHash must be keccak256 of the raw bytes",
-  );
+    // The receipt hash is over the RAW bytes — not a re-encoded string.
+    assert.equal(
+      receipt.payloadHash.toLowerCase(),
+      keccak256(raw).toLowerCase(),
+      "receipt payloadHash must be keccak256 of the raw bytes",
+    );
 
-  // And the buyer-side verifier passes over the bytes actually received.
-  const verdict = await verifyReceipt(received, receipt);
-  assert.equal(verdict.verified, true, verdict.reason);
-
-  handler.stop();
-  up.close();
-  fac.close();
-  app.close();
+    // And the buyer-side verifier passes over the bytes actually received.
+    // FAIL-CLOSED: verified=true requires the expected attester to be pinned.
+    const expected = privateKeyToAccount(PPB_KEY).address;
+    const verdict = await verifyReceipt(received, receipt, expected);
+    assert.equal(verdict.verified, true, verdict.reason);
+  } finally {
+    // Unconditional teardown — a failed assertion above must not leak the
+    // listening servers (they keep the event loop alive and hang the suite).
+    handler.stop();
+    up.close();
+    fac.close();
+    app.close();
+  }
 });
 
 test("schema violation → fail closed (502), no receipt", async () => {
@@ -465,19 +483,21 @@ test("schema violation → fail closed (502), no receipt", async () => {
     },
   });
   const app = await startApp(handler);
-  await waitFor(async () => (await fetch(`${app.url}/wrapped/`)).status === 402);
+  try {
+    await waitFor(async () => (await fetch(`${app.url}/wrapped/`)).status === 402);
 
-  const r = await paidGet(`${app.url}/wrapped/`);
+    const r = await paidGet(`${app.url}/wrapped/`);
 
-  assert.equal(r.status, 502, "schema mismatch must fail closed");
-  assert.equal(r.headers.get("x-byte-attestation"), null, "no receipt on a non-conforming payload");
-  const body = await r.json();
-  assert.equal(body.error, "upstream_schema_violation");
-
-  handler.stop();
-  up.close();
-  fac.close();
-  app.close();
+    assert.equal(r.status, 502, "schema mismatch must fail closed");
+    assert.equal(r.headers.get("x-byte-attestation"), null, "no receipt on a non-conforming payload");
+    const body = await r.json();
+    assert.equal(body.error, "upstream_schema_violation");
+  } finally {
+    handler.stop();
+    up.close();
+    fac.close();
+    app.close();
+  }
 });
 
 test("SSRF: upstream redirect is BLOCKED (502), never followed, no receipt", async () => {
@@ -496,22 +516,24 @@ test("SSRF: upstream redirect is BLOCKED (502), never followed, no receipt", asy
     attestationKey: PPB_KEY,
   });
   const app = await startApp(handler);
-  await waitFor(async () => (await fetch(`${app.url}/wrapped/`)).status === 402);
+  try {
+    await waitFor(async () => (await fetch(`${app.url}/wrapped/`)).status === 402);
 
-  const r = await paidGet(`${app.url}/wrapped/`);
-  assert.equal(r.status, 502, "an upstream redirect must fail closed");
-  assert.equal(
-    r.headers.get("x-byte-attestation"),
-    null,
-    "no receipt on a blocked redirect (200-only gate)",
-  );
-  const body = await r.json();
-  assert.equal(body.error, "upstream_redirect_blocked");
-
-  handler.stop();
-  up.close();
-  fac.close();
-  app.close();
+    const r = await paidGet(`${app.url}/wrapped/`);
+    assert.equal(r.status, 502, "an upstream redirect must fail closed");
+    assert.equal(
+      r.headers.get("x-byte-attestation"),
+      null,
+      "no receipt on a blocked redirect (200-only gate)",
+    );
+    const body = await r.json();
+    assert.equal(body.error, "upstream_redirect_blocked");
+  } finally {
+    handler.stop();
+    up.close();
+    fac.close();
+    app.close();
+  }
 });
 
 // ── engine-level guards (no payment gate needed — exercise fulfill() directly) ──
@@ -535,67 +557,78 @@ function startStatusUpstream(
 test("engine: only an exact upstream 200 yields a receipt (201/204 pass through, no receipt)", async () => {
   for (const code of [200, 201, 204]) {
     const up = await startStatusUpstream(code, code === 204 ? "" : JSON.stringify({ ok: code }));
-    const engine = new TrustEngine({
-      upstream: up.url,
-      price: { perCallUsdc: "0.01" },
-      payTo: PAY_TO,
-      network: NETWORK,
-      attestationKey: PPB_KEY,
-    });
-    const r = await engine.fulfill({});
-    assert.equal(r.status, code, `status must be the REAL upstream status ${code}`);
-    if (code === 200) {
-      assert.ok(r.receipt, "an exact 200 carries a receipt");
-    } else {
-      assert.equal(r.receipt, null, `${code} (2xx-non-200) must carry NO signed receipt`);
+    try {
+      const engine = new TrustEngine({
+        upstream: up.url,
+        price: { perCallUsdc: "0.01" },
+        payTo: PAY_TO,
+        network: NETWORK,
+        attestationKey: PPB_KEY,
+      });
+      const r = await engine.fulfill({});
+      assert.equal(r.status, code, `status must be the REAL upstream status ${code}`);
+      if (code === 200) {
+        assert.ok(r.receipt, "an exact 200 carries a receipt");
+      } else {
+        assert.equal(r.receipt, null, `${code} (2xx-non-200) must carry NO signed receipt`);
+      }
+    } finally {
+      up.close();
     }
-    up.close();
   }
 });
 
 test("engine: 304 is NOT a redirect (passes through, no receipt); 302 IS blocked", async () => {
   const up304 = await startStatusUpstream(304, "");
-  const e1 = new TrustEngine({
-    upstream: up304.url, price: { perCallUsdc: "0.01" }, payTo: PAY_TO, network: NETWORK, attestationKey: PPB_KEY,
-  });
-  const r304 = await e1.fulfill({});
-  assert.equal(r304.status, 304, "304 must pass through with its real status, not be blocked as a redirect");
-  assert.equal(r304.receipt, null, "304 carries no receipt");
-  up304.close();
+  try {
+    const e1 = new TrustEngine({
+      upstream: up304.url, price: { perCallUsdc: "0.01" }, payTo: PAY_TO, network: NETWORK, attestationKey: PPB_KEY,
+    });
+    const r304 = await e1.fulfill({});
+    assert.equal(r304.status, 304, "304 must pass through with its real status, not be blocked as a redirect");
+    assert.equal(r304.receipt, null, "304 carries no receipt");
+  } finally {
+    up304.close();
+  }
 
   const up302 = await startRedirectUpstream("http://169.254.169.254/");
-  const e2 = new TrustEngine({
-    upstream: up302.url, price: { perCallUsdc: "0.01" }, payTo: PAY_TO, network: NETWORK, attestationKey: PPB_KEY,
-  });
-  const r302 = await e2.fulfill({});
-  assert.equal(r302.status, 502, "302 must be blocked");
-  assert.equal(r302.receipt, null, "a blocked redirect carries no receipt");
-  assert.equal(JSON.parse(Buffer.from(r302.bodyBytes).toString("utf8")).error, "upstream_redirect_blocked");
-  up302.close();
+  try {
+    const e2 = new TrustEngine({
+      upstream: up302.url, price: { perCallUsdc: "0.01" }, payTo: PAY_TO, network: NETWORK, attestationKey: PPB_KEY,
+    });
+    const r302 = await e2.fulfill({});
+    assert.equal(r302.status, 502, "302 must be blocked");
+    assert.equal(r302.receipt, null, "a blocked redirect carries no receipt");
+    assert.equal(JSON.parse(Buffer.from(r302.bodyBytes).toString("utf8")).error, "upstream_redirect_blocked");
+  } finally {
+    up302.close();
+  }
 });
 
 test("engine: buyer path cannot escape the configured upstream path prefix (SSRF path pin)", async () => {
   const up = await startUpstream({ secret: "INTERNAL-ADJACENT-PATH" });
-  const engine = new TrustEngine({
-    upstream: `${up.url}/quote`, // pinned to the /quote subtree
-    price: { perCallUsdc: "0.01" },
-    payTo: PAY_TO,
-    network: NETWORK,
-    attestationKey: PPB_KEY,
-  });
+  try {
+    const engine = new TrustEngine({
+      upstream: `${up.url}/quote`, // pinned to the /quote subtree
+      price: { perCallUsdc: "0.01" },
+      payTo: PAY_TO,
+      network: NETWORK,
+      attestationKey: PPB_KEY,
+    });
 
-  // traversal ABOVE the pinned prefix → fail closed, no receipt, never fetched.
-  const escaped = await engine.fulfill({ pathAndQuery: "/../admin/keys" });
-  assert.equal(escaped.status, 502, "path traversal must fail closed");
-  assert.equal(escaped.receipt, null, "no receipt on a path escape");
-  assert.equal(JSON.parse(Buffer.from(escaped.bodyBytes).toString("utf8")).error, "upstream_path_escape");
+    // traversal ABOVE the pinned prefix → fail closed, no receipt, never fetched.
+    const escaped = await engine.fulfill({ pathAndQuery: "/../admin/keys" });
+    assert.equal(escaped.status, 502, "path traversal must fail closed");
+    assert.equal(escaped.receipt, null, "no receipt on a path escape");
+    assert.equal(JSON.parse(Buffer.from(escaped.bodyBytes).toString("utf8")).error, "upstream_path_escape");
 
-  // a sub-path UNDER the prefix is still allowed (sub-path forwarding works).
-  const ok = await engine.fulfill({ pathAndQuery: "/sub" });
-  assert.equal(ok.status, 200, "a sub-path under the pinned prefix is allowed");
-  assert.ok(ok.receipt, "an allowed sub-path carries a receipt");
-
-  up.close();
+    // a sub-path UNDER the prefix is still allowed (sub-path forwarding works).
+    const ok = await engine.fulfill({ pathAndQuery: "/sub" });
+    assert.equal(ok.status, 200, "a sub-path under the pinned prefix is allowed");
+    assert.ok(ok.receipt, "an allowed sub-path carries a receipt");
+  } finally {
+    up.close();
+  }
 });
 
 test("HEAD on a paid route → 405, NEVER a free signed receipt", async () => {
@@ -613,15 +646,17 @@ test("HEAD on a paid route → 405, NEVER a free signed receipt", async () => {
   });
   const app = await startApp(handler);
 
-  const r = await fetch(`${app.url}/wrapped/`, { method: "HEAD" });
-  assert.equal(r.status, 405, "HEAD on a paid route must be 405 (not a free 200)");
-  assert.equal(r.headers.get("x-byte-attestation"), null, "405 HEAD must NOT carry a signed receipt");
-  assert.equal(r.headers.get("allow"), "GET", "405 advertises the real paid method");
-
-  handler.stop();
-  up.close();
-  fac.close();
-  app.close();
+  try {
+    const r = await fetch(`${app.url}/wrapped/`, { method: "HEAD" });
+    assert.equal(r.status, 405, "HEAD on a paid route must be 405 (not a free 200)");
+    assert.equal(r.headers.get("x-byte-attestation"), null, "405 HEAD must NOT carry a signed receipt");
+    assert.equal(r.headers.get("allow"), "GET", "405 advertises the real paid method");
+  } finally {
+    handler.stop();
+    up.close();
+    fac.close();
+    app.close();
+  }
 });
 
 test("discovery.list → a manifest entry under the provider's name", async () => {
@@ -640,16 +675,18 @@ test("discovery.list → a manifest entry under the provider's name", async () =
       category: "financial",
     },
   });
-  const entry = handler.manifestEntry("https://acme.example/quotes");
-  assert.ok(entry);
-  assert.equal(entry!.name, "Acme Quotes");
-  assert.equal(entry!.category, "financial");
-  assert.equal(entry!.method, "GET");
-  assert.ok(entry!.accepts.length >= 1);
-  assert.equal(entry!.receipt?.header, "X-BYTE-Attestation");
-  assert.equal(entry!.receipt?.tier, "delivery");
-  assert.ok(entry!.receipt?.attester);
-
-  handler.stop();
-  up.close();
+  try {
+    const entry = handler.manifestEntry("https://acme.example/quotes");
+    assert.ok(entry);
+    assert.equal(entry!.name, "Acme Quotes");
+    assert.equal(entry!.category, "financial");
+    assert.equal(entry!.method, "GET");
+    assert.ok(entry!.accepts.length >= 1);
+    assert.equal(entry!.receipt?.header, "X-BYTE-Attestation");
+    assert.equal(entry!.receipt?.tier, "delivery");
+    assert.ok(entry!.receipt?.attester);
+  } finally {
+    handler.stop();
+    up.close();
+  }
 });

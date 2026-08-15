@@ -21,7 +21,7 @@ export {
   PAYLOAD_ATTESTATION_TYPES,
 } from "./attestation.js";
 export { signerFromKey } from "./signer.js";
-export { verifyReceipt, parseReceiptHeader } from "./verify.js";
+export { verifyReceipt, parseReceiptHeader, verifyEmbeddedAttestation } from "./verify.js";
 export type { ReceiptVerdict } from "./verify.js";
 export {
   resolvePrice,

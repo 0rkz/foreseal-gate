@@ -17,6 +17,7 @@ import {
   signerFromKey,
   verifyReceipt,
   parseReceiptHeader,
+  verifyEmbeddedAttestation,
   buildDomain,
   PAYLOAD_ATTESTATION_TYPES,
 } from "../src/core/index.js";
@@ -29,8 +30,10 @@ test("positive control: a producer receipt verifies under the consensus domain",
   const producer = new AttestationProducer({ signer: signerFromKey(KEY) });
   const body = JSON.stringify({ ok: true, n: 1 });
   const receipt = await producer.signBody(body);
+  const attester = producer.attesterAddress() as `0x${string}`;
 
-  const v = await verifyReceipt(body, receipt);
+  // FAIL-CLOSED: verified=true requires the expected attester to be pinned.
+  const v = await verifyReceipt(body, receipt, attester);
   assert.equal(v.verified, true, v.reason);
   assert.equal(v.hashMatch, true);
   assert.equal(v.signerMatch, true);
@@ -164,19 +167,21 @@ test("expectedAttester mismatch → verified=false even though the signer matche
   assert.match(v.reason, /expected attester/i);
 });
 
-test("expectedAttester absent → still verified, but reason is NOT 'safe to act'", async () => {
+test("expectedAttester absent → verified=false (fail-closed default, no permissive pass)", async () => {
+  // FAIL-CLOSED CONTRACT: omitting expectedAttester must NOT default to
+  // verified. Bytes and signature are otherwise valid (hashMatch/signerMatch
+  // true), but with no pinned trust root there is nothing to assert
+  // "safe to act" against, so `verified` stays false.
   const producer = new AttestationProducer({ signer: signerFromKey(KEY) });
   const body = JSON.stringify({ ok: 1 });
   const receipt = await producer.signBody(body);
 
   const v = await verifyReceipt(body, receipt);
-  assert.equal(v.verified, true, v.reason);
+  assert.equal(v.hashMatch, true, "bytes are intact");
+  assert.equal(v.signerMatch, true, "signature is genuine");
   assert.equal(v.attesterMatch, undefined, "no attester comparison was made");
-  assert.doesNotMatch(
-    v.reason,
-    /safe to act/i,
-    "must soften the verdict when no attester is pinned",
-  );
+  assert.equal(v.verified, false, "omitting expectedAttester must fail closed, not default-verify");
+  assert.match(v.reason, /no expectedAttester/i);
 });
 
 test("parseReceiptHeader returns null on bad JSON (never throws)", () => {
@@ -259,4 +264,63 @@ test("consensus pin: forked-domain sig with a CANONICAL wire domain (divergence 
     /forked domain/i,
     "the divergence check did NOT fire (wire domain is canonical); signerMatch is the cause",
   );
+});
+
+// ── verifyEmbeddedAttestation: parseReceiptHeader + verifyReceipt in one call ──
+
+test("verifyEmbeddedAttestation: valid header + correct expectedAttester → verified:true", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY) });
+  const body = JSON.stringify({ ok: true, n: 1 });
+  const receipt = await producer.signBody(body);
+  const header = JSON.stringify(receipt);
+  const attester = producer.attesterAddress() as `0x${string}`;
+
+  const v = await verifyEmbeddedAttestation(body, header, attester);
+  assert.equal(v.verified, true, v.reason);
+  assert.equal(v.attesterMatch, true);
+});
+
+test("verifyEmbeddedAttestation: missing/empty header → verified:false, fail-closed reason", async () => {
+  const body = JSON.stringify({ ok: true, n: 1 });
+
+  const missing = await verifyEmbeddedAttestation(body, null);
+  assert.equal(missing.verified, false);
+  assert.match(missing.reason, /no or unparseable X-BYTE-Attestation header/i);
+
+  const absent = await verifyEmbeddedAttestation(body, undefined);
+  assert.equal(absent.verified, false);
+  assert.match(absent.reason, /no or unparseable X-BYTE-Attestation header/i);
+
+  const empty = await verifyEmbeddedAttestation(body, "");
+  assert.equal(empty.verified, false);
+  assert.match(empty.reason, /no or unparseable X-BYTE-Attestation header/i);
+
+  const unparseable = await verifyEmbeddedAttestation(body, "not json{");
+  assert.equal(unparseable.verified, false);
+  assert.match(unparseable.reason, /no or unparseable X-BYTE-Attestation header/i);
+});
+
+test("verifyEmbeddedAttestation: tampered body → verified:false", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY) });
+  const body = JSON.stringify({ price: 64000 });
+  const receipt = await producer.signBody(body);
+  const header = JSON.stringify(receipt);
+  const attester = producer.attesterAddress() as `0x${string}`;
+
+  const tampered = body.replace("64000", "99999");
+  const v = await verifyEmbeddedAttestation(tampered, header, attester);
+  assert.equal(v.verified, false);
+  assert.equal(v.hashMatch, false);
+});
+
+test("verifyEmbeddedAttestation: valid header but omitted expectedAttester → verified:false (fail-closed)", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY) });
+  const body = JSON.stringify({ ok: true, n: 1 });
+  const receipt = await producer.signBody(body);
+  const header = JSON.stringify(receipt);
+
+  const v = await verifyEmbeddedAttestation(body, header);
+  assert.equal(v.hashMatch, true, "bytes are intact");
+  assert.equal(v.signerMatch, true, "signature is genuine");
+  assert.equal(v.verified, false, "omitting expectedAttester must fail closed, not default-verify");
 });

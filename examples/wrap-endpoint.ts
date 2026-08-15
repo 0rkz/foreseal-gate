@@ -8,6 +8,10 @@
  *   # pay via an x402 client, then the paid 200 carries X-BYTE-Attestation.
  *
  * The buyer verifies that receipt with verifyReceipt() before acting (see README).
+ *
+ * This example settles on Base SEPOLIA against the public discoverable
+ * facilitator (no keys, no mainnet funds) so it works out of the box. See
+ * "Going to mainnet" in the README for the mainnet-facilitator swap.
  */
 
 import express from "express";
@@ -22,7 +26,12 @@ const handler = trustMiddleware({
   upstream: "https://api.coinbase.com/v2/prices/BTC-USD/spot",
   price: { perCallUsdc: "0.001" },
   payTo: "0x07B8C1D531958A3193eA527aea52A9f26bcfE91B", // the PROVIDER's USDC addr
-  network: "base", // Base mainnet (eip155:8453)
+  // Explicit on purpose: the public facilitator below only settles Base
+  // SEPOLIA — pairing it with the library's mainnet-default network would
+  // fail closed with a 503. See README "Going to mainnet" to swap both for
+  // real Base USDC.
+  network: "base-sepolia",
+  facilitatorUrl: "https://x402.org/facilitator",
   discovery: {
     list: true,
     name: "BTC Spot Price",

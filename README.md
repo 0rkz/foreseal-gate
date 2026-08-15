@@ -33,7 +33,13 @@ app.use(
   trustMiddleware({
     upstream: "https://my-api.internal/quote", // your real endpoint
     price: { perCallUsdc: "0.01" },            // or { perKBUsdc, floorUsdc }
-    payTo: "0xYourUSDCAddress",                // x402 settles here (Base mainnet)
+    payTo: "0xYourUSDCAddress",                // your USDC address
+    // Explicit on purpose: the public discoverable facilitator below only
+    // settles Base SEPOLIA (testnet USDC) — pairing it with the library's
+    // mainnet default network would fail closed with a 503. This pair works
+    // out of the box, no keys, no mainnet funds.
+    network: "base-sepolia",
+    facilitatorUrl: "https://x402.org/facilitator",
     // attestation defaults to 'delivery' — needs X402_MIDDLEWARE_ATTESTATION_KEY
   }),
 );
@@ -47,7 +53,15 @@ Set the delivery attester key in the environment:
 export X402_MIDDLEWARE_ATTESTATION_KEY=0x<32-byte-hex>
 ```
 
-That's it. `GET /quote` now returns **402** until paid, proxies your upstream on payment, and stamps every paid 200 with `X-BYTE-Attestation`.
+That's it. `GET /quote` now returns **402** until paid, proxies your upstream on payment, and stamps every paid 200 with `X-BYTE-Attestation` — copy-paste this and it settles end-to-end on Base Sepolia with no facilitator keys and no mainnet funds.
+
+### Going to mainnet
+
+The quickstart above intentionally pins Base Sepolia so it works with zero setup. To take a paid route live on **Base mainnet** with real USDC:
+
+1. Set `network: "base"` (or drop `network` entirely — `eip155:8453` / Base mainnet is the library's default).
+2. Point `facilitatorUrl` at a **mainnet-capable** facilitator — the public `https://x402.org/facilitator` above only settles Base Sepolia and will fail closed (503) on mainnet. Options: Coinbase's CDP facilitator (`facilitatorAuth: "cdp"`, needs `npm i @coinbase/x402` + `CDP_API_KEY_*` env — see `TrustMiddlewareConfig.facilitatorAuth`), or your own self-hosted x402 facilitator.
+3. `payTo` must be an address that can receive real USDC on Base, and the buyer's wallet needs real Base USDC to pay with.
 
 ## Config (`TrustMiddlewareConfig`)
 
@@ -142,6 +156,13 @@ app.get("/.well-known/x402.json", (_req, res) => {
   res.json({ x402Version: 1, resources: [handler.manifestEntry("https://acme.example/quote")] });
 });
 ```
+
+## Changelog
+
+**0.2.0**
+- **Breaking: `verifyReceipt` is fail-closed by default.** Omitting `expectedAttester` now returns `verified:false` (previously it verified with a softened reason). Pin the attester you trust as the third argument to get `verified:true`.
+- **New:** `verifyEmbeddedAttestation(receivedBody, attestationHeader, expectedAttester?)` — parses the `X-BYTE-Attestation` header and verifies it in one call; fails closed (never throws) on a missing/unparseable header.
+- **Quickstart fix:** the README/example now settle on Base Sepolia against the public discoverable facilitator out of the box (no 503, no keys). See "Going to mainnet" for the real-USDC swap.
 
 ## Framework-agnostic core
 

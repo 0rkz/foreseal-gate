@@ -158,17 +158,17 @@ export async function verifyReceipt(
     signerMatch = false;
   }
 
-  // When the buyer pins an expectedAttester, fold recoveredSigner===expectedAttester
-  // into the verdict. Absent it, attesterMatch is undefined and does NOT gate
-  // `verified` (preserving back-compat), but the reason is softened — the buyer
-  // has not pinned a trust root, so "safe to act" is not asserted.
+  // FAIL-CLOSED: an omitted expectedAttester must NOT default to verified.
+  // `attesterMatch` is undefined when no expectedAttester was given (no
+  // comparison was made), and `verified` requires attesterMatch === true — so
+  // omitting the attester yields verified:false, not a silent pass.
   const attesterMatch =
     expectedAttester == null
       ? undefined
       : recoveredSigner?.toLowerCase() === expectedAttester.toLowerCase();
 
   const verified =
-    hashMatch && signerMatch && !expired && !domainMismatch && attesterMatch !== false;
+    hashMatch && signerMatch && !expired && !domainMismatch && attesterMatch === true;
   return {
     verified,
     recomputedHash,
@@ -178,11 +178,7 @@ export async function verifyReceipt(
     attesterMatch,
     expired,
     reason: verified
-      ? `bytes match the receipt hash and the signature recovered to the named signer under the consensus BYTE Library domain — ${
-          expectedAttester != null
-            ? "and the signer is the expected attester; safe to act"
-            : "no expectedAttester was pinned, so assert the recovered signer is an attester you trust before acting"
-        }`
+      ? "bytes match the receipt hash and the signature recovered to the named signer under the consensus BYTE Library domain, and the signer is the expected attester; safe to act"
       : domainMismatch
         ? `receipt domain is not the consensus BYTE Library domain (got ${describeDomain(receipt.domain)}; expected chainId ${canonical.chainId} / ${canonical.verifyingContract}) — refusing to verify under a forked domain`
         : !hashMatch
@@ -191,7 +187,9 @@ export async function verifyReceipt(
             ? "signature did not recover to the receipt's publisher under the consensus domain; do not act"
             : expired
               ? "receipt deadline has passed (expired); re-fetch before acting"
-              : `the signature recovered to the receipt's publisher under the consensus domain, but that signer is not the expected attester (${expectedAttester}) — do not act`,
+              : expectedAttester == null
+                ? "bytes and signature are valid, but no expectedAttester was pinned — refusing to verify closed by default; pass the attester address you trust as the third argument to verifyReceipt() to get verified=true"
+                : `the signature recovered to the receipt's publisher under the consensus domain, but that signer is not the expected attester (${expectedAttester}) — do not act`,
   };
 }
 
@@ -204,4 +202,33 @@ export function parseReceiptHeader(headerValue: string): ByteAttestation | null 
   } catch {
     return null;
   }
+}
+
+/**
+ * Convenience wrapper over {@link parseReceiptHeader} + {@link verifyReceipt}:
+ * verify the X-BYTE-Attestation header a buyer received in one call.
+ *
+ * FAIL-CLOSED, matching verifyReceipt's contract — NEVER throws on bad input.
+ * A missing, empty, or unparseable header returns `verified:false` with a
+ * clear reason rather than crashing the buyer's request path; a valid header
+ * is delegated to {@link verifyReceipt} unchanged (so the same
+ * omitted-expectedAttester fail-closed contract applies here too).
+ */
+export async function verifyEmbeddedAttestation(
+  receivedBody: Uint8Array | string,
+  attestationHeader: string | null | undefined,
+  expectedAttester?: Address,
+): Promise<ReceiptVerdict> {
+  const receipt = attestationHeader ? parseReceiptHeader(attestationHeader) : null;
+  if (!receipt) {
+    return {
+      verified: false,
+      recomputedHash: keccak256(toBytes(receivedBody)).toLowerCase() as Hex,
+      hashMatch: false,
+      signerMatch: false,
+      expired: false,
+      reason: "no or unparseable X-BYTE-Attestation header — fail-closed",
+    };
+  }
+  return verifyReceipt(receivedBody, receipt, expectedAttester);
 }

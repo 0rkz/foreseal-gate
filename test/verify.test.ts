@@ -111,6 +111,42 @@ test("malformed receipt (empty object) → verified=false, no throw", async () =
   assert.match(v.reason, /malformed|incomplete|fail-closed/i);
 });
 
+test("hostile receivedBody (not string/Uint8Array) → verified=false, NEVER throws", async () => {
+  // An untyped JS caller can pass anything at runtime — an already-parsed
+  // response body, null, a bare number, an array, undefined, a boolean.
+  // keccak256 THROWS on all of these; the guard in verifyReceipt must catch
+  // it before that call, not let it escape as an uncaught TypeError.
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY) });
+  const body = JSON.stringify({ ok: true, n: 1 });
+  const receipt = await producer.signBody(body);
+  const attester = producer.attesterAddress() as `0x${string}`;
+
+  const hostileBodies: unknown[] = [null, 42, { ok: true }, [1, 2, 3], undefined, true, 9007199254740993n];
+  for (const hostile of hostileBodies) {
+    const v = await verifyReceipt(hostile as never, receipt, attester);
+    assert.equal(
+      v.verified,
+      false,
+      `expected verified=false for receivedBody=${String(hostile)}`,
+    );
+    assert.equal(v.hashMatch, false);
+    assert.match(v.reason, /not a string or Uint8Array/i);
+  }
+});
+
+test("positive control (Uint8Array body): a producer receipt verifies over raw bytes too", async () => {
+  // Do-not-over-guard check: a REAL Uint8Array body must still verify.
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY) });
+  const bodyStr = JSON.stringify({ ok: true, n: 2 });
+  const receipt = await producer.signBody(bodyStr);
+  const attester = producer.attesterAddress() as `0x${string}`;
+  const bodyBytes = new TextEncoder().encode(bodyStr);
+
+  const v = await verifyReceipt(bodyBytes, receipt, attester);
+  assert.equal(v.verified, true, v.reason);
+  assert.equal(v.hashMatch, true);
+});
+
 test("expired receipt → verified=false, expired=true (bytes + signer otherwise valid)", async () => {
   // ttlS negative → deadline in the past, but signed under the canonical domain.
   const producer = new AttestationProducer({ signer: signerFromKey(KEY), ttlS: -10 });
@@ -323,4 +359,42 @@ test("verifyEmbeddedAttestation: valid header but omitted expectedAttester → v
   assert.equal(v.hashMatch, true, "bytes are intact");
   assert.equal(v.signerMatch, true, "signature is genuine");
   assert.equal(v.verified, false, "omitting expectedAttester must fail closed, not default-verify");
+});
+
+test("verifyEmbeddedAttestation: hostile receivedBody → verified=false, NEVER throws (valid header + no header, both paths)", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY) });
+  const body = JSON.stringify({ ok: true, n: 1 });
+  const receipt = await producer.signBody(body);
+  const header = JSON.stringify(receipt);
+  const attester = producer.attesterAddress() as `0x${string}`;
+
+  const hostileBodies: unknown[] = [null, 42, { ok: true }, [1, 2, 3], undefined, true];
+  for (const hostile of hostileBodies) {
+    // path 1: header parses fine → delegates to verifyReceipt, which guards.
+    const withHeader = await verifyEmbeddedAttestation(hostile as never, header, attester);
+    assert.equal(withHeader.verified, false, `valid-header path: receivedBody=${String(hostile)}`);
+    assert.match(withHeader.reason, /not a string or Uint8Array/i);
+
+    // path 2: header missing → the function's own early-return branch, which
+    // has its own independent hostile-body guard (it does not delegate).
+    const noHeader = await verifyEmbeddedAttestation(hostile as never, null);
+    assert.equal(noHeader.verified, false, `missing-header path: receivedBody=${String(hostile)}`);
+    assert.match(noHeader.reason, /no or unparseable X-BYTE-Attestation header/i);
+  }
+});
+
+test("verifyEmbeddedAttestation: attestationHeader as string[] (Node IncomingHttpHeaders shape) → uses the first element", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY) });
+  const body = JSON.stringify({ ok: true, n: 1 });
+  const receipt = await producer.signBody(body);
+  const header = JSON.stringify(receipt);
+  const attester = producer.attesterAddress() as `0x${string}`;
+
+  const v = await verifyEmbeddedAttestation(body, [header], attester);
+  assert.equal(v.verified, true, v.reason);
+
+  // an empty array behaves like a missing header — fail closed, no throw.
+  const empty = await verifyEmbeddedAttestation(body, []);
+  assert.equal(empty.verified, false);
+  assert.match(empty.reason, /no or unparseable X-BYTE-Attestation header/i);
 });

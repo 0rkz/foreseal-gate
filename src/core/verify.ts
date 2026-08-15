@@ -81,6 +81,19 @@ function toBytes(received: Uint8Array | string): Uint8Array {
     : received;
 }
 
+/** True iff `x` is something we can hash — a string or a Uint8Array. Guards
+ *  the untyped-caller path: keccak256 THROWS on anything else (null, a
+ *  number, a parsed JSON object, an array, a boolean, ...), and this module's
+ *  contract is verified=false on bad input, never a thrown TypeError. */
+function isHashableBody(x: unknown): x is Uint8Array | string {
+  return typeof x === "string" || x instanceof Uint8Array;
+}
+
+/** Sentinel recomputedHash for when NO hash could be computed (a hostile
+ *  receivedBody) — deliberately NOT a real 32-byte digest, so it can never be
+ *  mistaken for a genuine payloadHash match. */
+const NO_HASH = "0x" as Hex;
+
 /**
  * Verify a receipt against the exact bytes received. Pass the raw response body
  * (string or Uint8Array) and the parsed X-BYTE-Attestation header object.
@@ -90,6 +103,23 @@ export async function verifyReceipt(
   receipt: ByteAttestation,
   expectedAttester?: Address,
 ): Promise<ReceiptVerdict> {
+  // FAIL-CLOSED on a hostile/untyped receivedBody (null, a number, an
+  // already-parsed object/array, undefined, a boolean, ...) — keccak256
+  // throws on anything that isn't bytes/string, and an untyped JS caller
+  // passing e.g. a parsed response body must get verified=false here, not a
+  // TypeError that crashes its request path (same contract as the
+  // malformed-receipt branch below).
+  if (!isHashableBody(receivedBody)) {
+    return {
+      verified: false,
+      recomputedHash: NO_HASH,
+      hashMatch: false,
+      signerMatch: false,
+      expired: false,
+      reason: `received body is not a string or Uint8Array (got ${typeof receivedBody}) — cannot recompute the payload hash; fail-closed`,
+    };
+  }
+
   const recomputedHash = keccak256(toBytes(receivedBody)).toLowerCase() as Hex;
 
   // Fail-closed on an empty / structurally-incomplete receipt — never throw on a
@@ -212,18 +242,28 @@ export function parseReceiptHeader(headerValue: string): ByteAttestation | null 
  * A missing, empty, or unparseable header returns `verified:false` with a
  * clear reason rather than crashing the buyer's request path; a valid header
  * is delegated to {@link verifyReceipt} unchanged (so the same
- * omitted-expectedAttester fail-closed contract applies here too).
+ * hostile-receivedBody and omitted-expectedAttester fail-closed contracts
+ * apply here too). `attestationHeader` also accepts `string[]` (the first
+ * element is used) since Node's IncomingHttpHeaders can yield an array.
  */
 export async function verifyEmbeddedAttestation(
   receivedBody: Uint8Array | string,
-  attestationHeader: string | null | undefined,
+  attestationHeader: string | string[] | null | undefined,
   expectedAttester?: Address,
 ): Promise<ReceiptVerdict> {
-  const receipt = attestationHeader ? parseReceiptHeader(attestationHeader) : null;
+  const headerValue = Array.isArray(attestationHeader)
+    ? attestationHeader[0]
+    : attestationHeader;
+  const receipt = headerValue ? parseReceiptHeader(headerValue) : null;
   if (!receipt) {
+    // This branch does not delegate to verifyReceipt, so it needs its own
+    // hostile-receivedBody guard — a missing header AND a hostile body must
+    // still fail closed rather than throw.
     return {
       verified: false,
-      recomputedHash: keccak256(toBytes(receivedBody)).toLowerCase() as Hex,
+      recomputedHash: isHashableBody(receivedBody)
+        ? (keccak256(toBytes(receivedBody)).toLowerCase() as Hex)
+        : NO_HASH,
       hashMatch: false,
       signerMatch: false,
       expired: false,

@@ -8,7 +8,7 @@
  *  - an empty / malformed receipt → verified=false, NEVER throws
  */
 
-import { test } from "node:test";
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { keccak256, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
@@ -978,6 +978,152 @@ test("FIX regression: explicit { mode: 'archival' } still opts in correctly, and
   assert.equal(emptyOpts.verified, false, "default ({} opts, no mode) must still reject an expired receipt");
 });
 
+// ── FIX 1 pin: a CALLABLE lying hasOwnProperty is not subsumed by FIX 2 ──────
+//
+// Mutation testing showed that reverting FIX 1 alone (i.e. going back to the
+// live `Object.prototype.hasOwnProperty.call(...)` lookup, keeping FIX 2's
+// try/catch) leaves the suite above green: every poison value used above
+// (`true, "yes", 1, {}, [], null`) is JSON-expressible, and JSON cannot
+// express a callable — so the un-captured lookup either isn't callable
+// itself (`.call` on `true` throws) or IS callable but can't be made to
+// RETURN true convincingly enough to matter, and either way FIX 2's
+// try/catch absorbs the throw and the tests can't tell the difference.
+//
+// A CALLABLE poison (something a naive-deep-merge gadget alone can't
+// produce, but a live `Object.prototype.hasOwnProperty` reassignment can)
+// breaks that: `Object.prototype.hasOwnProperty.call(opts, "mode")` just
+// CALLS the poisoned function and returns whatever it says — true, lying —
+// with nothing thrown. Combined with a polluted `Object.prototype.mode =
+// "archival"`, an un-captured wantsArchivalMode reads `opts.mode` through
+// the (now-poisoned-truthy) own-property check, then through the polluted
+// prototype for the value itself, and grants archival mode to a plain `{}`
+// opts on an EXPIRED receipt — an archival fail-open, no throw anywhere, so
+// FIX 2 cannot catch what never threw. FIX 1 (the module-scope `HAS_OWN`
+// captured before any test can run) is the ONLY thing that prevents this.
+//
+// Every test below restores BOTH globals in `finally`: `hasOwnProperty` by
+// REASSIGNING the native reference captured above as `NATIVE_HAS_OWN`
+// (never `delete` — see the comment above that capture: `delete` would
+// erase the property from Object.prototype permanently, for the rest of the
+// process), and `mode` by `delete` (it is synthetic; it was never a real
+// property of Object.prototype, so `delete` is the correct restore for it).
+
+test("FIX 1 PIN: callable lying hasOwnProperty (() => true) + polluted Object.prototype.mode='archival' + expired receipt + {} opts → verified:false, act mode, NEVER an archival fail-open (verifyReceipt AND verifyEmbeddedAttestation)", async () => {
+  try {
+    (Object.prototype as Record<string, unknown>).hasOwnProperty = () => true;
+    (Object.prototype as Record<string, unknown>).mode = "archival";
+
+    // Sanity: both poisons must actually be live, or this test proves nothing.
+    assert.notEqual(
+      (Object.prototype as Record<string, unknown>).hasOwnProperty,
+      NATIVE_HAS_OWN,
+      "sanity: hasOwnProperty must actually be poisoned",
+    );
+    assert.equal(
+      (Object.prototype as Record<string, unknown>).mode,
+      "archival",
+      "sanity: mode must actually be polluted",
+    );
+
+    const producer = new AttestationProducer({ signer: signerFromKey(KEY), ttlS: -10 });
+    const body = JSON.stringify({ ok: true, n: 400 });
+    const receipt = await producer.signBody(body);
+    const attester = producer.attesterAddress() as `0x${string}`;
+    const header = JSON.stringify(receipt);
+
+    const v1 = await verifyReceipt(body, receipt, attester, {});
+    assert.equal(
+      v1.mode,
+      "act",
+      "a callable lying hasOwnProperty + polluted mode must still resolve to act, not archival",
+    );
+    assert.equal(
+      v1.verified,
+      false,
+      "an expired receipt must NOT verify — this poison combination must not buy an archival fail-open",
+    );
+
+    const v2 = await verifyEmbeddedAttestation(body, header, attester, {});
+    assert.equal(v2.mode, "act");
+    assert.equal(v2.verified, false);
+  } finally {
+    (Object.prototype as Record<string, unknown>).hasOwnProperty = NATIVE_HAS_OWN;
+    delete (Object.prototype as Record<string, unknown>).mode;
+  }
+});
+
+test("FIX 1 PIN variants: an object wrapper with a lying .call, and a plain function declaration, as the poisoned hasOwnProperty + polluted mode → still act/verified:false (the pin is not brittle to one exact callable shape)", async () => {
+  const poisonVariants: Array<[string, unknown]> = [
+    ["object wrapper whose .call lies", { call: () => true }],
+    ["function declaration returning true unconditionally", function () {
+      return true;
+    }],
+  ];
+
+  for (const [label, poison] of poisonVariants) {
+    try {
+      (Object.prototype as Record<string, unknown>).hasOwnProperty = poison;
+      (Object.prototype as Record<string, unknown>).mode = "archival";
+
+      const producer = new AttestationProducer({ signer: signerFromKey(KEY), ttlS: -10 });
+      const body = JSON.stringify({ ok: true, variant: label });
+      const receipt = await producer.signBody(body);
+      const attester = producer.attesterAddress() as `0x${string}`;
+
+      const v = await verifyReceipt(body, receipt, attester, {});
+      assert.equal(v.mode, "act", `[${label}] must resolve to act mode, not archival`);
+      assert.equal(v.verified, false, `[${label}] must not get an archival fail-open on an expired receipt`);
+    } finally {
+      (Object.prototype as Record<string, unknown>).hasOwnProperty = NATIVE_HAS_OWN;
+      delete (Object.prototype as Record<string, unknown>).mode;
+    }
+  }
+});
+
+test("FIX 1 PIN control: the same callable lying hasOwnProperty WITHOUT a polluted mode → still act/verified:false (proves the assertion above isn't accidentally passing for the wrong reason)", async () => {
+  try {
+    (Object.prototype as Record<string, unknown>).hasOwnProperty = () => true;
+    // Deliberately NOT polluting `mode` here — isolates the hasOwnProperty
+    // poison as the only variable, so a false pass here would mean the load-
+    // bearing test above is vacuous.
+
+    const producer = new AttestationProducer({ signer: signerFromKey(KEY), ttlS: -10 });
+    const body = JSON.stringify({ ok: true, n: 401 });
+    const receipt = await producer.signBody(body);
+    const attester = producer.attesterAddress() as `0x${string}`;
+
+    const v = await verifyReceipt(body, receipt, attester, {});
+    assert.equal(v.mode, "act");
+    assert.equal(v.verified, false);
+  } finally {
+    (Object.prototype as Record<string, unknown>).hasOwnProperty = NATIVE_HAS_OWN;
+  }
+});
+
+test("FIX 1 PIN regression: with the callable hasOwnProperty poison + polluted mode both still active, an explicit { mode: 'archival' } on a valid UNEXPIRED receipt still opts in correctly — the guard must not become permanently deaf", async () => {
+  try {
+    (Object.prototype as Record<string, unknown>).hasOwnProperty = () => true;
+    (Object.prototype as Record<string, unknown>).mode = "archival";
+
+    const producer = new AttestationProducer({ signer: signerFromKey(KEY) }); // fresh, not expired
+    const body = JSON.stringify({ ok: true, n: 402 });
+    const receipt = await producer.signBody(body);
+    const attester = producer.attesterAddress() as `0x${string}`;
+
+    const v = await verifyReceipt(body, receipt, attester, { mode: "archival" });
+    assert.equal(
+      v.mode,
+      "archival",
+      "an explicit, own { mode: 'archival' } must still opt in even with the poison active",
+    );
+    assert.equal(v.verified, true, v.reason);
+    assert.equal(v.assertion, "provenance-only-timeless");
+  } finally {
+    (Object.prototype as Record<string, unknown>).hasOwnProperty = NATIVE_HAS_OWN;
+    delete (Object.prototype as Record<string, unknown>).mode;
+  }
+});
+
 // ── hostile expectedAttester: the unfuzzed third argument ────────────────────
 //
 // expectedAttester is an untyped runtime value. `.toLowerCase()` on anything
@@ -1042,4 +1188,25 @@ test("hostile expectedAttester is reported distinctly — never conflated with '
     "a hostile attester must not be reported as the omitted-attester case",
   );
   assert.match(v.reason, /not a usable value|fail-closed/i);
+});
+
+// ── sentinel: nothing in this file leaks global state past its own test ─────
+//
+// Runs once, after every test in this file has finished (not just the
+// hasOwnProperty/mode pollution tests above — every test in the file,
+// order-independent). Every pollution test in this file restores its own
+// mess in `finally`, but a single missed restore would otherwise only show
+// up as a flaky failure in some LATER, unrelated test — silent and hard to
+// trace. This makes that failure mode loud and points straight at the leak.
+after(() => {
+  assert.equal(
+    Object.prototype.hasOwnProperty,
+    NATIVE_HAS_OWN,
+    "Object.prototype.hasOwnProperty must be the native reference after every test in this file has run — some test failed to restore it in finally",
+  );
+  assert.equal(
+    NATIVE_HAS_OWN.call(Object.prototype, "mode"),
+    false,
+    "Object.prototype.mode must not be left behind by any pollution test in this file — some test failed to delete it in finally",
+  );
 });

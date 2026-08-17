@@ -21,6 +21,7 @@ import {
   verifyEmbeddedAttestation,
   buildDomain,
   PAYLOAD_ATTESTATION_TYPES,
+  type VerifyOptions,
 } from "../src/core/index.js";
 
 const KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
@@ -280,6 +281,35 @@ test("expectedAttester absent → verified=false (fail-closed default, no permis
   assert.equal(v.verified, false, "omitting expectedAttester must fail closed, not default-verify");
   assert.match(v.reason, /no expectedAttester/i);
 });
+
+// A realistic prototype-pollution gadget: JSON.parse gives an object with an
+// OWN property literally named "__proto__" (JSON.parse does not special-case
+// it — the object's real prototype is untouched). A naive recursive
+// deep-merge that then does `target[key] = ...` for key="__proto__" DOES
+// trigger the inherited Object.prototype.__proto__ setter, and recursing into
+// it lets a nested key land on the GLOBAL Object.prototype. This is the same
+// class of bug as the classic lodash-merge / minimist prototype-pollution
+// CVEs — reproduced here (not just asserted) so the fix is proven against the
+// actual gadget, not a hand-set property. Shared by every prototype-pollution
+// test below so each one poisons a REAL merge output, not a stand-in.
+function naiveDeepMerge(
+  target: Record<string, unknown>,
+  source: Record<string, unknown>,
+): Record<string, unknown> {
+  for (const key in source) {
+    const val = source[key];
+    if (val !== null && typeof val === "object" && !Array.isArray(val)) {
+      // `target[key]` for key="__proto__" reads through the inherited
+      // accessor and returns target's actual prototype (Object.prototype for
+      // a plain {}) — recursing into THAT is what lets the nested key land
+      // on the global prototype below.
+      naiveDeepMerge(target[key] as Record<string, unknown>, val as Record<string, unknown>);
+    } else {
+      target[key] = val;
+    }
+  }
+  return target;
+}
 
 test("parseReceiptHeader returns null on bad JSON (never throws)", () => {
   assert.equal(parseReceiptHeader("not json{"), null);
@@ -735,33 +765,6 @@ test("prototype pollution: Object.prototype.mode='archival' must NOT flip a plai
 });
 
 test("prototype pollution: a wire-shaped {\"__proto__\":{\"mode\":\"archival\"}} payload merged through a naive deep-merge must NOT flip archival mode", async () => {
-  // A realistic gadget: JSON.parse gives an object with an OWN property
-  // literally named "__proto__" (JSON.parse does not special-case it — the
-  // object's real prototype is untouched). A naive recursive deep-merge that
-  // then does `target[key] = ...` for key="__proto__" DOES trigger the
-  // inherited Object.prototype.__proto__ setter, and recursing into it lets a
-  // nested "mode" key land on the GLOBAL Object.prototype. This is the same
-  // class of bug as the classic lodash-merge / minimist prototype-pollution
-  // CVEs — reproduced here to prove the gadget, not just assert the fix.
-  function naiveDeepMerge(
-    target: Record<string, unknown>,
-    source: Record<string, unknown>,
-  ): Record<string, unknown> {
-    for (const key in source) {
-      const val = source[key];
-      if (val !== null && typeof val === "object" && !Array.isArray(val)) {
-        // `target[key]` for key="__proto__" reads through the inherited
-        // accessor and returns target's actual prototype (Object.prototype
-        // for a plain {}) — recursing into THAT is what lets the nested
-        // "mode" key land on the global prototype below.
-        naiveDeepMerge(target[key] as Record<string, unknown>, val as Record<string, unknown>);
-      } else {
-        target[key] = val;
-      }
-    }
-    return target;
-  }
-
   try {
     const gadget = JSON.parse('{"__proto__":{"mode":"archival"}}');
     naiveDeepMerge({}, gadget);
@@ -818,6 +821,161 @@ test("prototype pollution guard does not break the legitimate explicit { mode: '
   assert.equal(v.mode, "archival");
   assert.equal(v.verified, true, v.reason);
   assert.equal(v.assertion, "provenance-only-timeless");
+});
+
+// ── wantsArchivalMode hardening: poisoned hasOwnProperty + hostile opts ──────
+//
+// Two crash sites found in review of the guard above:
+//
+//  FIX 1 (the guard itself is poisonable): `Object.prototype.hasOwnProperty`
+//  is itself a pollutable inherited value. The SAME naive-deep-merge gadget
+//  used above, given a `{"__proto__":{"hasOwnProperty":...}}` payload,
+//  replaces it with a non-callable value — then the un-captured
+//  `Object.prototype.hasOwnProperty.call(...)` throws
+//  `TypeError: ... .call is not a function`. Fixed by capturing the real
+//  method at module load (`HAS_OWN`), before any merge of untrusted input
+//  can run.
+//
+//  FIX 2 (the guard runs outside every try/catch): wantsArchivalMode is
+//  called BEFORE verifyReceipt's own try block, so a throwing own `mode`
+//  getter, or a Proxy with throwing traps, would escape uncaught. Fixed by
+//  wrapping the guard body in its own try/catch, defaulting to `false`
+//  ("act" mode) on any throw.
+//
+// Every test restores global state in a `finally` so a poisoned
+// Object.prototype can never leak into another test.
+
+// `Object.prototype.hasOwnProperty` is a REAL native own property, unlike the
+// synthetic `mode` used in the pollution tests above — assigning over it
+// replaces the SAME property slot in place (it isn't shadowed), so
+// `delete Object.prototype.hasOwnProperty` after poisoning it does NOT
+// restore the native method; it erases the property from Object.prototype
+// entirely, for the rest of the process (Object.prototype's own [[Prototype]]
+// is null — there is nothing to fall back to). Every test below captures the
+// real method BEFORE poisoning and reassigns it (not `delete`) in `finally`.
+const NATIVE_HAS_OWN = Object.prototype.hasOwnProperty;
+
+test("FIX 1: Object.prototype.hasOwnProperty poisoned via the naive-deep-merge gadget → expired receipt with {} opts returns verified:false, NEVER throws (verifyReceipt AND verifyEmbeddedAttestation)", async () => {
+  try {
+    const gadget = JSON.parse('{"__proto__":{"hasOwnProperty":true}}');
+    naiveDeepMerge({}, gadget);
+    assert.equal(
+      (Object.prototype as Record<string, unknown>).hasOwnProperty,
+      true,
+      "sanity: the gadget must actually have replaced Object.prototype.hasOwnProperty for this test to mean anything",
+    );
+
+    const producer = new AttestationProducer({ signer: signerFromKey(KEY), ttlS: -10 });
+    const body = JSON.stringify({ ok: true, n: 300 });
+    const receipt = await producer.signBody(body);
+    const attester = producer.attesterAddress() as `0x${string}`;
+    const header = JSON.stringify(receipt);
+
+    // Pre-fix, the un-captured `Object.prototype.hasOwnProperty.call(opts, "mode")`
+    // in wantsArchivalMode would throw here — `.call` is not a function on a
+    // poisoned `true` — and that throw escaped uncaught (wantsArchivalMode ran
+    // before verifyReceipt's own try block). The captured module-scope HAS_OWN
+    // is immune: it was bound before this poisoning ran.
+    const v1 = await verifyReceipt(body, receipt, attester, {});
+    assert.equal(v1.mode, "act");
+    assert.equal(v1.verified, false, "an expired receipt must still fail closed, not throw");
+
+    const v2 = await verifyEmbeddedAttestation(body, header, attester, {});
+    assert.equal(v2.mode, "act");
+    assert.equal(v2.verified, false);
+  } finally {
+    (Object.prototype as Record<string, unknown>).hasOwnProperty = NATIVE_HAS_OWN;
+  }
+});
+
+test("FIX 1: all 6 JSON-expressible poison values for hasOwnProperty → no throw, no archival pass", async () => {
+  // JSON cannot express a callable, so none of these can ever be tricked
+  // into RETURNING true (a fail-open) — but each is a distinct shape a
+  // pollution payload could carry, and each must fail closed without
+  // throwing.
+  const poisonValues: unknown[] = [true, "yes", 1, {}, [], null];
+
+  for (const poison of poisonValues) {
+    try {
+      (Object.prototype as Record<string, unknown>).hasOwnProperty = poison;
+
+      const producer = new AttestationProducer({ signer: signerFromKey(KEY), ttlS: -10 });
+      const body = JSON.stringify({ ok: true, poison: String(poison) });
+      const receipt = await producer.signBody(body);
+      const attester = producer.attesterAddress() as `0x${string}`;
+
+      const v = await verifyReceipt(body, receipt, attester, {});
+      assert.equal(v.mode, "act", `hasOwnProperty poisoned to ${JSON.stringify(poison)} must still resolve to 'act'`);
+      assert.equal(v.verified, false, `hasOwnProperty poisoned to ${JSON.stringify(poison)} must not grant an archival pass`);
+    } finally {
+      (Object.prototype as Record<string, unknown>).hasOwnProperty = NATIVE_HAS_OWN;
+    }
+  }
+});
+
+test("FIX 2: opts with a throwing own 'mode' getter → no throw, verified:false, act mode", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY), ttlS: -10 });
+  const body = JSON.stringify({ ok: true, n: 301 });
+  const receipt = await producer.signBody(body);
+  const attester = producer.attesterAddress() as `0x${string}`;
+  const header = JSON.stringify(receipt);
+
+  const evilOpts = {
+    get mode(): "archival" {
+      throw new Error("evil mode getter");
+    },
+  };
+
+  const v1 = await verifyReceipt(body, receipt, attester, evilOpts as never);
+  assert.equal(v1.mode, "act");
+  assert.equal(v1.verified, false, "a throwing mode getter must fail closed to act mode, never throw");
+
+  const v2 = await verifyEmbeddedAttestation(body, header, attester, evilOpts as never);
+  assert.equal(v2.mode, "act");
+  assert.equal(v2.verified, false);
+});
+
+test("FIX 2: opts as a Proxy with throwing has/get/getOwnPropertyDescriptor traps → no throw, verified:false, act mode", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY), ttlS: -10 });
+  const body = JSON.stringify({ ok: true, n: 302 });
+  const receipt = await producer.signBody(body);
+  const attester = producer.attesterAddress() as `0x${string}`;
+
+  const hostileProxy = new Proxy({} as VerifyOptions, {
+    has() {
+      throw new Error("evil has trap");
+    },
+    get() {
+      throw new Error("evil get trap");
+    },
+    getOwnPropertyDescriptor() {
+      throw new Error("evil getOwnPropertyDescriptor trap");
+    },
+  });
+
+  const v = await verifyReceipt(body, receipt, attester, hostileProxy);
+  assert.equal(v.mode, "act");
+  assert.equal(v.verified, false, "a hostile Proxy opts must fail closed to act mode, never throw");
+});
+
+test("FIX regression: explicit { mode: 'archival' } still opts in correctly, and the default path (no opts) is unchanged, after the HAS_OWN capture + try/catch hardening", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY), ttlS: -10 });
+  const body = JSON.stringify({ ok: true, n: 303 });
+  const receipt = await producer.signBody(body);
+  const attester = producer.attesterAddress() as `0x${string}`;
+
+  const archival = await verifyReceipt(body, receipt, attester, { mode: "archival" });
+  assert.equal(archival.mode, "archival");
+  assert.equal(archival.verified, true, archival.reason);
+  assert.equal(archival.assertion, "provenance-only-timeless");
+
+  const noOpts = await verifyReceipt(body, receipt, attester);
+  assert.equal(noOpts.mode, "act");
+  assert.equal(noOpts.verified, false, "default (no opts) must still reject an expired receipt");
+
+  const emptyOpts = await verifyReceipt(body, receipt, attester, {});
+  assert.equal(emptyOpts.mode, "act");
+  assert.equal(emptyOpts.verified, false, "default ({} opts, no mode) must still reject an expired receipt");
 });
 
 // ── hostile expectedAttester: the unfuzzed third argument ────────────────────

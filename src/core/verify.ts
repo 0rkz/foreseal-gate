@@ -129,6 +129,19 @@ function isHashableBody(x: unknown): x is Uint8Array | string {
   return typeof x === "string" || x instanceof Uint8Array;
 }
 
+/** Captured at module load — BEFORE any application code has had a chance to
+ *  run a naive deep-merge of untrusted input over `Object.prototype`. Reading
+ *  `Object.prototype.hasOwnProperty` fresh at call time (as an earlier version
+ *  of this guard did) is itself poisonable through the exact same gadget the
+ *  guard below defends against: a `{"__proto__":{"hasOwnProperty":true}}`
+ *  payload merged through a naive deep-merge replaces the inherited method
+ *  with a non-callable value, so `Object.prototype.hasOwnProperty.call(...)`
+ *  throws `TypeError: ... .call is not a function` instead of running the
+ *  own-property check at all. Binding the real method here, before any
+ *  merge of untrusted input can run, means the guard keeps working no matter
+ *  what shape a later pollution takes. */
+const HAS_OWN = Object.prototype.hasOwnProperty;
+
 /** True iff `opts` carries its OWN `mode: "archival"` property. Guards
  *  against prototype pollution: `opts?.mode` reads through the prototype
  *  chain, so a polluted `Object.prototype.mode = "archival"` (e.g. via a
@@ -136,13 +149,25 @@ function isHashableBody(x: unknown): x is Uint8Array | string {
  *  deep-merge) would silently flip ANY caller that passes an options object
  *  — including a plain `{}` — into archival mode, letting an expired receipt
  *  read as verified. An own-property check closes that: only an explicit,
- *  own `{ mode: "archival" }` can opt in. */
+ *  own `{ mode: "archival" }` can opt in. Uses the module-scope `HAS_OWN`
+ *  (never the live `Object.prototype.hasOwnProperty`) so poisoning
+ *  `hasOwnProperty` itself can't defeat the check.
+ *
+ *  Wrapped in its own try/catch and defaulting to `false` (→ "act" mode) on
+ *  any throw: a hostile `opts` — a throwing own `mode` getter, or a Proxy
+ *  with throwing `has`/`get`/`getOwnPropertyDescriptor` traps — must fail
+ *  closed to the safe default, not escape uncaught. "act" is safe here
+ *  because it additionally requires `!expired`, so a poisoned/hostile opts
+ *  can never buy an archival pass this way either. This function is called
+ *  BEFORE the try block in verifyReceipt/verifyEmbeddedAttestation, so it
+ *  needs this guard of its own — the module's contract is "never throws,"
+ *  full stop, and that has to hold before the main try block starts too. */
 function wantsArchivalMode(opts: VerifyOptions | undefined): boolean {
-  return (
-    opts != null &&
-    Object.prototype.hasOwnProperty.call(opts, "mode") &&
-    opts.mode === "archival"
-  );
+  try {
+    return opts != null && HAS_OWN.call(opts, "mode") && opts.mode === "archival";
+  } catch {
+    return false;
+  }
 }
 
 /** Sentinel recomputedHash for when NO hash could be computed (a hostile

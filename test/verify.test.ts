@@ -16,6 +16,7 @@ import {
   AttestationProducer,
   signerFromKey,
   verifyReceipt,
+  verifyProvenance,
   parseReceiptHeader,
   verifyEmbeddedAttestation,
   buildDomain,
@@ -441,6 +442,246 @@ test("verifyEmbeddedAttestation: hostile receivedBody → verified=false, NEVER 
     assert.equal(noHeader.verified, false, `missing-header path: receivedBody=${String(hostile)}`);
     assert.match(noHeader.reason, /no or unparseable X-BYTE-Attestation header/i);
   }
+});
+
+// ── archival mode (opt-in, timeless provenance question) ─────────────────────
+//
+// Default behavior (no opts, or opts without mode:"archival") must stay
+// BYTE-IDENTICAL to 0.2.0 — every test above this section proves that by
+// passing unchanged. These tests prove the NEW opt-in path: it is impossible
+// to get an archival pass by accident, and it is fail-closed on everything
+// EXCEPT expiry.
+
+test("archival mode: an expired-but-otherwise-valid receipt → verified:true, expired:true, provenance-only assertion", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY), ttlS: -10 });
+  const body = JSON.stringify({ ok: true, n: 7 });
+  const receipt = await producer.signBody(body);
+  const attester = producer.attesterAddress() as `0x${string}`;
+
+  // default ("act") mode must still reject it — unchanged 0.2.0 behavior.
+  const actVerdict = await verifyReceipt(body, receipt, attester);
+  assert.equal(actVerdict.mode, "act");
+  assert.equal(actVerdict.verified, false, "default mode must reject an expired receipt");
+  assert.equal(actVerdict.expired, true);
+  assert.equal(actVerdict.assertion, "not-verified");
+
+  // archival mode, via the options arg.
+  const archivalVerdict = await verifyReceipt(body, receipt, attester, { mode: "archival" });
+  assert.equal(archivalVerdict.mode, "archival");
+  assert.equal(archivalVerdict.verified, true, archivalVerdict.reason);
+  assert.equal(archivalVerdict.expired, true, "expiry is surfaced, not hidden, on an archival pass");
+  assert.equal(archivalVerdict.assertion, "provenance-only-timeless");
+  // the archival reason must explicitly disclaim freshness/safety-to-act — not
+  // just omit the act-mode success string, but actively say it does NOT hold.
+  assert.match(archivalVerdict.reason, /does not assert freshness or safety-to-act/i);
+  assert.doesNotMatch(
+    archivalVerdict.reason,
+    /and the signer is the expected attester; safe to act$/i,
+    "the archival reason must not be the unmodified act-mode success string",
+  );
+
+  // archival mode, via the verifyProvenance convenience export — same result.
+  const provenanceVerdict = await verifyProvenance(body, receipt, attester);
+  assert.equal(provenanceVerdict.verified, true, provenanceVerdict.reason);
+  assert.equal(provenanceVerdict.mode, "archival");
+  assert.equal(provenanceVerdict.expired, true);
+  assert.equal(provenanceVerdict.assertion, "provenance-only-timeless");
+});
+
+test("archival mode: tampered bytes → verified:false in BOTH modes", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY) });
+  const body = JSON.stringify({ price: 100 });
+  const receipt = await producer.signBody(body);
+  const attester = producer.attesterAddress() as `0x${string}`;
+  const tampered = body.replace("100", "999");
+
+  const act = await verifyReceipt(tampered, receipt, attester);
+  const archival = await verifyReceipt(tampered, receipt, attester, { mode: "archival" });
+  assert.equal(act.verified, false);
+  assert.equal(archival.verified, false, "archival mode is not a bypass for hash mismatch");
+  assert.equal(archival.hashMatch, false);
+  assert.equal(archival.assertion, "not-verified");
+});
+
+test("archival mode: wrong (unexpected) attester → verified:false in BOTH modes", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY) });
+  const body = JSON.stringify({ ok: 1 });
+  const receipt = await producer.signBody(body);
+  const wrong = privateKeyToAccount(OTHER_KEY).address;
+
+  const act = await verifyReceipt(body, receipt, wrong);
+  const archival = await verifyReceipt(body, receipt, wrong, { mode: "archival" });
+  assert.equal(act.verified, false);
+  assert.equal(archival.verified, false, "archival mode still requires attesterMatch === true");
+  assert.equal(archival.attesterMatch, false);
+  assert.equal(archival.assertion, "not-verified");
+});
+
+test("archival mode: omitted attester → verified:false in BOTH modes (no accidental pass)", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY) });
+  const body = JSON.stringify({ ok: 1 });
+  const receipt = await producer.signBody(body);
+
+  const act = await verifyReceipt(body, receipt);
+  const archival = await verifyReceipt(body, receipt, undefined, { mode: "archival" });
+  assert.equal(act.verified, false);
+  assert.equal(
+    archival.verified,
+    false,
+    "archival mode must NOT verify without a pinned attester — attesterMatch===true is still required",
+  );
+  assert.equal(archival.attesterMatch, undefined);
+  assert.equal(archival.assertion, "not-verified");
+});
+
+test("archival mode: forked domain → verified:false in BOTH modes", async () => {
+  const account = privateKeyToAccount(KEY);
+  const body = JSON.stringify({ asset: "ETH", price: 3200 });
+  const forked = { ...buildDomain(), chainId: 1 };
+  const receipt = await forgeReceipt(account, body, forked);
+
+  const act = await verifyReceipt(body, receipt);
+  const archival = await verifyReceipt(body, receipt, undefined, { mode: "archival" });
+  assert.equal(act.verified, false);
+  assert.equal(archival.verified, false, "a forked-domain receipt must NOT verify in archival mode either");
+  assert.equal(archival.assertion, "not-verified");
+});
+
+test("archival mode: a fresh, valid receipt → verified:true in BOTH modes", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY) });
+  const body = JSON.stringify({ ok: true, fresh: true });
+  const receipt = await producer.signBody(body);
+  const attester = producer.attesterAddress() as `0x${string}`;
+
+  const act = await verifyReceipt(body, receipt, attester);
+  const archival = await verifyReceipt(body, receipt, attester, { mode: "archival" });
+  assert.equal(act.verified, true, act.reason);
+  assert.equal(act.assertion, "safe-to-act-now");
+  assert.equal(archival.verified, true, archival.reason);
+  assert.equal(archival.expired, false);
+  assert.equal(archival.assertion, "provenance-only-timeless");
+});
+
+test("archival mode: an unrecognized/garbage mode value falls back to 'act', never to 'archival'", async () => {
+  // Explicit-only contract: nothing but the literal string "archival" may
+  // trigger the archival path — a typo, a truthy garbage value, or any other
+  // string must default to the safe "act" behavior, never silently open the
+  // archival door.
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY), ttlS: -10 });
+  const body = JSON.stringify({ ok: true });
+  const receipt = await producer.signBody(body);
+  const attester = producer.attesterAddress() as `0x${string}`;
+
+  const garbageValues = ["Archival", "ARCHIVAL", "archive", "", "act "] as unknown[];
+  for (const garbage of garbageValues) {
+    const v = await verifyReceipt(body, receipt, attester, {
+      mode: garbage as never,
+    });
+    assert.equal(v.mode, "act", `mode=${JSON.stringify(garbage)} must fall back to "act"`);
+    assert.equal(v.verified, false, `an expired receipt with mode=${JSON.stringify(garbage)} must NOT verify`);
+  }
+});
+
+test("archival mode: hostile-input matrix (receivedBody) never throws in archival mode", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY) });
+  const body = JSON.stringify({ ok: true, n: 1 });
+  const receipt = await producer.signBody(body);
+  const attester = producer.attesterAddress() as `0x${string}`;
+
+  const hostileBodies: unknown[] = [null, 42, { ok: true }, [1, 2, 3], undefined, true, 9007199254740993n];
+  for (const hostile of hostileBodies) {
+    const v = await verifyReceipt(hostile as never, receipt, attester, { mode: "archival" });
+    assert.equal(v.verified, false, `expected verified=false for receivedBody=${String(hostile)}`);
+    assert.equal(v.mode, "archival");
+    assert.equal(v.assertion, "not-verified");
+    assert.match(v.reason, /not a string or Uint8Array/i);
+  }
+});
+
+test("archival mode: hostile receipt fields (Symbol deadline, throwing getter domain) never throw in archival mode", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY) });
+  const body = JSON.stringify({ ok: true, n: 1 });
+  const receipt = await producer.signBody(body);
+  const attester = producer.attesterAddress() as `0x${string}`;
+
+  const hostileDeadline = { ...receipt, deadline: Symbol("evil") };
+  const v1 = await verifyReceipt(body, hostileDeadline as never, attester, { mode: "archival" });
+  assert.equal(v1.verified, false);
+
+  const hostileDomain = {
+    ...receipt,
+    domain: {
+      get name() {
+        throw new Error("evil getter");
+      },
+      version: "1",
+      chainId: 421614,
+      verifyingContract: "0x44729bB148F46d8Db509E47b0453edc271e06e95",
+    },
+  };
+  const v2 = await verifyReceipt(body, hostileDomain as never, attester, { mode: "archival" });
+  assert.equal(v2.verified, false);
+});
+
+test("archival mode: malformed receipt (empty object) → verified:false, no throw", async () => {
+  const v = await verifyReceipt("{}", {} as never, undefined, { mode: "archival" });
+  assert.equal(v.verified, false);
+  assert.equal(v.mode, "archival");
+  assert.match(v.reason, /malformed|incomplete|fail-closed/i);
+});
+
+// ── archival mode via verifyEmbeddedAttestation (raw header path) ────────────
+
+test("verifyEmbeddedAttestation archival mode: expired header → verified:true, expired:true", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY), ttlS: -10 });
+  const body = JSON.stringify({ ok: true, n: 9 });
+  const receipt = await producer.signBody(body);
+  const header = JSON.stringify(receipt);
+  const attester = producer.attesterAddress() as `0x${string}`;
+
+  const actVerdict = await verifyEmbeddedAttestation(body, header, attester);
+  assert.equal(actVerdict.verified, false, "default mode rejects an expired header");
+
+  const archivalVerdict = await verifyEmbeddedAttestation(body, header, attester, { mode: "archival" });
+  assert.equal(archivalVerdict.verified, true, archivalVerdict.reason);
+  assert.equal(archivalVerdict.expired, true);
+  assert.equal(archivalVerdict.mode, "archival");
+  assert.equal(archivalVerdict.assertion, "provenance-only-timeless");
+});
+
+test("verifyEmbeddedAttestation archival mode: tampered body → verified:false", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY) });
+  const body = JSON.stringify({ price: 64000 });
+  const receipt = await producer.signBody(body);
+  const header = JSON.stringify(receipt);
+  const attester = producer.attesterAddress() as `0x${string}`;
+  const tampered = body.replace("64000", "99999");
+
+  const v = await verifyEmbeddedAttestation(tampered, header, attester, { mode: "archival" });
+  assert.equal(v.verified, false);
+  assert.equal(v.hashMatch, false);
+});
+
+test("verifyEmbeddedAttestation archival mode: missing header → verified:false, mode surfaced, never throws", async () => {
+  const body = JSON.stringify({ ok: true });
+  const v = await verifyEmbeddedAttestation(body, null, undefined, { mode: "archival" });
+  assert.equal(v.verified, false);
+  assert.equal(v.mode, "archival");
+  assert.equal(v.assertion, "not-verified");
+  assert.match(v.reason, /no or unparseable X-BYTE-Attestation header/i);
+});
+
+test("verifyEmbeddedAttestation archival mode: attestationHeader as string[] → uses the first element, archival semantics apply", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY), ttlS: -10 });
+  const body = JSON.stringify({ ok: true, n: 5 });
+  const receipt = await producer.signBody(body);
+  const header = JSON.stringify(receipt);
+  const attester = producer.attesterAddress() as `0x${string}`;
+
+  const v = await verifyEmbeddedAttestation(body, [header], attester, { mode: "archival" });
+  assert.equal(v.verified, true, v.reason);
+  assert.equal(v.expired, true);
+  assert.equal(v.assertion, "provenance-only-timeless");
 });
 
 test("verifyEmbeddedAttestation: attestationHeader as string[] (Node IncomingHttpHeaders shape) → uses the first element", async () => {

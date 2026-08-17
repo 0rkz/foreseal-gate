@@ -55,9 +55,46 @@ function describeDomain(domain: AttestationDomain | undefined): string {
   return `name='${domain.name}', chainId=${domain.chainId}, verifyingContract=${domain.verifyingContract}`;
 }
 
+/**
+ * Which question this verdict answers:
+ *
+ *   - "act"      (default) — "is this safe to act on RIGHT NOW?" Fails closed
+ *                if the receipt is expired. This is the ONLY mode a caller
+ *                gets without asking for something else — a stale receipt can
+ *                never silently read as safe to act.
+ *   - "archival" (opt-in)  — "did this key sign these exact bytes, ever?" A
+ *                timeless provenance question for evidence already collected.
+ *                Deliberately does NOT check expiry. Must be requested
+ *                explicitly (`{ mode: "archival" }` or {@link verifyProvenance});
+ *                it is never the default and never inferred.
+ */
+export type VerifyMode = "act" | "archival";
+
+export interface VerifyOptions {
+  /** "act" (default) if omitted — freshness-gated, safe-to-act-now semantics,
+   *  byte-identical to 0.2.0. "archival" opts into the timeless provenance
+   *  question and sets aside ONLY the expiry check; every other fail-closed
+   *  check (hash, signature, domain, pinned attester) still applies. */
+  mode?: VerifyMode;
+}
+
 export interface ReceiptVerdict {
-  /** true iff bytes are intact AND the signature recovered to the publisher. */
+  /** What `verified` means here, given `mode`:
+   *   - mode "act"      → verified ⇒ safe to act on now.
+   *   - mode "archival" → verified ⇒ provenance holds (key signed these
+   *     bytes), timeless — NOT a safety-to-act or freshness claim. Check
+   *     `expired` separately; it can be `true` even when `verified` is `true`
+   *     in this mode. */
   verified: boolean;
+  /** Which question was asked. Always populated (defaults to "act") so a
+   *  logged verdict is self-describing and can't be misread later as the
+   *  other question's answer. */
+  mode: VerifyMode;
+  /** A single explicit label for what `verified` asserts — read this before
+   *  treating `verified:true` as "safe to act": only "safe-to-act-now" means
+   *  that. "provenance-only-timeless" means the signature checked out but
+   *  freshness was NOT evaluated. */
+  assertion: "safe-to-act-now" | "provenance-only-timeless" | "not-verified";
   /** keccak256 of the bytes the buyer actually received. */
   recomputedHash: Hex;
   /** Whether the recomputed hash equals the receipt's payloadHash. */
@@ -70,7 +107,10 @@ export interface ReceiptVerdict {
   /** When `expectedAttester` was passed to {@link verifyReceipt}: whether the
    *  recovered signer equals it. `undefined` if no expectedAttester was given. */
   attesterMatch?: boolean;
-  /** True if the receipt's deadline is in the past. */
+  /** True if the receipt's deadline is in the past. In "act" mode this alone
+   *  forces `verified:false`. In "archival" mode it is surfaced but does NOT
+   *  gate `verified` — read it together with `assertion` to know what an
+   *  archival `verified:true` actually promises. */
   expired: boolean;
   reason: string;
 }
@@ -102,7 +142,13 @@ export async function verifyReceipt(
   receivedBody: Uint8Array | string,
   receipt: ByteAttestation,
   expectedAttester?: Address,
+  opts?: VerifyOptions,
 ): Promise<ReceiptVerdict> {
+  // Explicit-only: "archival" must be asked for by name. Any other/omitted
+  // value (including a hostile non-string) falls back to "act" — the
+  // freshness-gated default — never to "archival".
+  const mode: VerifyMode = opts?.mode === "archival" ? "archival" : "act";
+
   // FAIL-CLOSED on a hostile/untyped receivedBody (null, a number, an
   // already-parsed object/array, undefined, a boolean, ...) — keccak256
   // throws on anything that isn't bytes/string, and an untyped JS caller
@@ -112,6 +158,8 @@ export async function verifyReceipt(
   if (!isHashableBody(receivedBody)) {
     return {
       verified: false,
+      mode,
+      assertion: "not-verified",
       recomputedHash: NO_HASH,
       hashMatch: false,
       signerMatch: false,
@@ -135,6 +183,8 @@ export async function verifyReceipt(
   ) {
     return {
       verified: false,
+      mode,
+      assertion: "not-verified",
       recomputedHash,
       hashMatch: false,
       signerMatch: false,
@@ -209,10 +259,24 @@ export async function verifyReceipt(
       ? undefined
       : recoveredSigner?.toLowerCase() === expectedAttester.toLowerCase();
 
+  // The ONLY thing "archival" mode sets aside is the expiry check — hash,
+  // signature, domain, and pinned-attester all still gate `verified` exactly
+  // as in "act" mode. This is what constraint #3 in the spec means by "fully
+  // fail-closed on everything else."
+  const expiryGates = mode === "act" ? !expired : true;
   const verified =
-    hashMatch && signerMatch && !expired && !domainMismatch && attesterMatch === true;
+    hashMatch && signerMatch && !domainMismatch && attesterMatch === true && expiryGates;
+
+  const assertion: ReceiptVerdict["assertion"] = !verified
+    ? "not-verified"
+    : mode === "archival"
+      ? "provenance-only-timeless"
+      : "safe-to-act-now";
+
   return {
     verified,
+    mode,
+    assertion,
     recomputedHash,
     hashMatch,
     recoveredSigner,
@@ -220,19 +284,43 @@ export async function verifyReceipt(
     attesterMatch,
     expired,
     reason: verified
-      ? "bytes match the receipt hash and the signature recovered to the named signer under the consensus BYTE Library domain, and the signer is the expected attester; safe to act"
+      ? mode === "archival"
+        ? `PROVENANCE HOLDS (archival mode): bytes match the receipt hash and the signature recovered to the expected attester under the consensus BYTE Library domain. This does NOT assert freshness or safety-to-act — expiry was deliberately not checked (expired=${expired}). This receipt cannot prove WHEN the bytes were observed (no signed timestamp exists); do not read this verdict as "safe to act now" — re-verify in the default "act" mode before acting.`
+        : "bytes match the receipt hash and the signature recovered to the named signer under the consensus BYTE Library domain, and the signer is the expected attester; safe to act"
       : domainMismatch
         ? `receipt domain is not the consensus BYTE Library domain (got ${describeDomain(receipt.domain)}; expected chainId ${canonical.chainId} / ${canonical.verifyingContract}) — refusing to verify under a forked domain`
         : !hashMatch
           ? "HASH MISMATCH — received bytes are NOT what was attested; do not act"
           : !signerMatch
             ? "signature did not recover to the receipt's publisher under the consensus domain; do not act"
-            : expired
+            : mode === "act" && expired
               ? "receipt deadline has passed (expired); re-fetch before acting"
               : expectedAttester == null
                 ? "bytes and signature are valid, but no expectedAttester was pinned — refusing to verify closed by default; pass the attester address you trust as the third argument to verifyReceipt() to get verified=true"
                 : `the signature recovered to the receipt's publisher under the consensus domain, but that signer is not the expected attester (${expectedAttester}) — do not act`,
   };
+}
+
+/**
+ * Convenience wrapper over {@link verifyReceipt} that explicitly asks the
+ * ARCHIVAL question: "did this key sign these exact bytes, ever?" — never
+ * "is this safe to act on now?" Equivalent to
+ * `verifyReceipt(receivedBody, receipt, expectedAttester, { mode: "archival" })`,
+ * named separately so a caller who wants the timeless provenance answer
+ * doesn't have to spell out the options object, and so a code review sees an
+ * unambiguous function name rather than an easy-to-miss option flag.
+ *
+ * Still fully fail-closed on hash, signature, domain, and pinned attester —
+ * ONLY the expiry check is set aside. `expired:true` and
+ * `assertion:"provenance-only-timeless"` are always surfaced on a pass so the
+ * result can never be misread as "safe to act."
+ */
+export async function verifyProvenance(
+  receivedBody: Uint8Array | string,
+  receipt: ByteAttestation,
+  expectedAttester?: Address,
+): Promise<ReceiptVerdict> {
+  return verifyReceipt(receivedBody, receipt, expectedAttester, { mode: "archival" });
 }
 
 /** Parse the X-BYTE-Attestation header value into a ByteAttestation, or `null`
@@ -262,7 +350,9 @@ export async function verifyEmbeddedAttestation(
   receivedBody: Uint8Array | string,
   attestationHeader: string | string[] | null | undefined,
   expectedAttester?: Address,
+  opts?: VerifyOptions,
 ): Promise<ReceiptVerdict> {
+  const mode: VerifyMode = opts?.mode === "archival" ? "archival" : "act";
   const headerValue = Array.isArray(attestationHeader)
     ? attestationHeader[0]
     : attestationHeader;
@@ -273,6 +363,8 @@ export async function verifyEmbeddedAttestation(
     // still fail closed rather than throw.
     return {
       verified: false,
+      mode,
+      assertion: "not-verified",
       recomputedHash: isHashableBody(receivedBody)
         ? (keccak256(toBytes(receivedBody)).toLowerCase() as Hex)
         : NO_HASH,
@@ -282,5 +374,5 @@ export async function verifyEmbeddedAttestation(
       reason: "no or unparseable X-BYTE-Attestation header — fail-closed",
     };
   }
-  return verifyReceipt(receivedBody, receipt, expectedAttester);
+  return verifyReceipt(receivedBody, receipt, expectedAttester, opts);
 }

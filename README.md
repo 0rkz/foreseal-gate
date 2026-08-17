@@ -85,10 +85,10 @@ interface TrustMiddlewareConfig {
 
 | Tier | Who signs | What it proves |
 |---|---|---|
-| **delivery-integrity** (default) | the PayPerByte middleware attester key | *"PayPerByte delivered exactly these bytes at time T, tamper-evident in transit."* The recovered signer is the PPB attester. |
+| **delivery-integrity** (default) | the middleware's own attestation key (`attestationKey` / `X402_MIDDLEWARE_ATTESTATION_KEY`) — set by whoever deploys this middleware | *"The holder of this key signed exactly these bytes — tamper-evident, valid until a signer-chosen deadline."* The recovered signer is whoever configured the key, not automatically PayPerByte. |
 | **provenance** (opt-in) | **your** key (`providerSigner`) | *"This provider vouches these bytes are theirs."* The recovered signer is you. |
 
-We can't attest to the **provenance** of data we didn't produce — so delivery-integrity is sold as exactly what it is (a signed, timestamped receipt of *what was served*, tamper-evident). Bring your own key for the stronger provenance claim. **Never market delivery-integrity as provenance.**
+Both tiers are signed by whoever deploys the middleware — by default that's the same operator running the endpoint, so out of the box neither tier is an independent third-party attestation. The distinction is which key you point the middleware at: `attestation: 'delivery'` (default) signs with the middleware's configured key; `attestation: 'provenance'` signs with your own production key (`providerSigner`), so the recovered signer is unambiguously the data's producer. **What neither tier proves:** that the data is correct, or when the bytes were served — the receipt's only temporal field is `deadline` (a signer-chosen expiry, default 300s from signing time; see `DEFAULT_TTL_S`), not a record of when the payload was observed or delivered. **Never market delivery-integrity as provenance, as independent third-party attestation, or as a correctness guarantee.**
 
 ```ts
 import { privateKeyToAccount } from "viem/accounts";
@@ -125,6 +125,37 @@ if (!verdict.verified) throw new Error(`do not act: ${verdict.reason}`);
 
 This is the **same** two-leg check the deployed PayPerByte verifiers perform (`keccak256(body) === payloadHash` **and** `recoverTypedDataAddress(...) === publisher`), against the consensus-critical `BYTE Library` EIP-712 domain — so any existing PayPerByte verifier checks this receipt identically.
 
+### Two different questions: "safe to act now?" vs. "did this key sign this, ever?"
+
+`verifyReceipt` answers **one question by default**: *is this receipt safe to act on right now?* That requires the receipt to be unexpired — five minutes after issuance (the default TTL), the answer becomes `verified:false`, correctly, because acting on stale data is not what "verified" means for a live call.
+
+Months later, an **auditor** asking about a receipt already collected as evidence has a different, timeless question: *did this key sign these exact bytes?* That question doesn't care about the deadline — provenance doesn't expire even though freshness does. 0.2.0 had no way to ask it; folding `!expired` into `verified` made every archived receipt permanently unverifiable.
+
+**0.3.0 adds an explicit, opt-in `archival` mode** that asks exactly that second question — and nothing else changes:
+
+```ts
+import { verifyReceipt, verifyProvenance } from "@foreseal/gate";
+
+// Default — unchanged from 0.2.0. Fails closed the moment the deadline passes.
+const live = await verifyReceipt(body, receipt, EXPECTED_ATTESTER);
+// live.verified === false once receipt.deadline < now(), regardless of anything else.
+
+// Opt-in — the timeless provenance question, for evidence already collected.
+const archived = await verifyReceipt(body, receipt, EXPECTED_ATTESTER, { mode: "archival" });
+// same as: const archived = await verifyProvenance(body, receipt, EXPECTED_ATTESTER);
+```
+
+Archival mode sets aside **only** the expiry check. Hash match, signature recovery under the consensus domain, domain-divergence rejection, and the pinned-attester check (`attesterMatch === true`) are all still fail-closed exactly as in the default mode — a tampered payload, a wrong signer, a forked domain, or an omitted attester still returns `verified:false` in archival mode too.
+
+There is no way to reach the archival answer by accident: it requires literally passing `{ mode: "archival" }` (any other value, a typo, or an omitted `opts` falls back to the default), or calling the separately-named `verifyProvenance(...)`. And the result never hides that it took the shortcut — every verdict carries:
+
+- `mode: "act" | "archival"` — which question was asked.
+- `assertion: "safe-to-act-now" | "provenance-only-timeless" | "not-verified"` — what `verified` actually means here. Only `"safe-to-act-now"` means it's safe to act.
+- `expired: boolean` — surfaced independently, so an archival pass on a receipt past its deadline still shows `expired: true` right next to `verified: true`. It is never silently dropped or folded away.
+- `reason` — on an archival pass, the text says provenance holds and explicitly states it is **not** a freshness or safety-to-act claim.
+
+**What archival mode still cannot prove:** *when* the bytes were observed. The receipt's only temporal field is `deadline` — a signer-chosen expiry set at signing time — not a signed record of when the payload existed. There is no signed timestamp in this format. If you need to prove a receipt existed *before* some external date (an existence-in-time claim, not just an authenticity claim), you need an independent anchor outside this package — e.g. publishing the receipt hash to a public timestamping service or an append-only log — this package only ever answers "who signed these bytes," never "and at what point in time did they do it."
+
 ## Fail-closed by design
 
 - **Facilitator unreachable → 503.** Paid routes fail closed and are **never** served free while the x402 facilitator is down. The middleware retries the facilitator handshake in the background; until it's ready, every paid request gets a 503.
@@ -158,6 +189,9 @@ app.get("/.well-known/x402.json", (_req, res) => {
 ```
 
 ## Changelog
+
+**0.3.0**
+- **New, non-breaking: opt-in `archival` mode** on `verifyReceipt` and `verifyEmbeddedAttestation` (`{ mode: "archival" }`), plus a separately-named `verifyProvenance(...)` convenience export. Answers the timeless provenance question ("did this key sign these exact bytes, ever?") instead of the default freshness-gated question ("is this safe to act on now?") — see [Two different questions](#two-different-questions-safe-to-act-now-vs-did-this-key-sign-this-ever) above. Default behavior (no `opts`, or any `mode` other than the literal `"archival"`) is byte-identical to 0.2.0 — every 0.2.0 test still passes unchanged. `ReceiptVerdict` gained `mode` and `assertion` fields so a verdict is self-describing and can't be misread later as the other question's answer.
 
 **0.2.0**
 - **Breaking: `verifyReceipt` is fail-closed by default.** Omitting `expectedAttester` now returns `verified:false` (previously it verified with a softened reason). Pin the attester you trust as the third argument to get `verified:true`.

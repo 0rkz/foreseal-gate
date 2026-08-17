@@ -129,6 +129,22 @@ function isHashableBody(x: unknown): x is Uint8Array | string {
   return typeof x === "string" || x instanceof Uint8Array;
 }
 
+/** True iff `opts` carries its OWN `mode: "archival"` property. Guards
+ *  against prototype pollution: `opts?.mode` reads through the prototype
+ *  chain, so a polluted `Object.prototype.mode = "archival"` (e.g. via a
+ *  `{"__proto__":{"mode":"archival"}}` payload merged through a naive
+ *  deep-merge) would silently flip ANY caller that passes an options object
+ *  — including a plain `{}` — into archival mode, letting an expired receipt
+ *  read as verified. An own-property check closes that: only an explicit,
+ *  own `{ mode: "archival" }` can opt in. */
+function wantsArchivalMode(opts: VerifyOptions | undefined): boolean {
+  return (
+    opts != null &&
+    Object.prototype.hasOwnProperty.call(opts, "mode") &&
+    opts.mode === "archival"
+  );
+}
+
 /** Sentinel recomputedHash for when NO hash could be computed (a hostile
  *  receivedBody) — deliberately NOT a real 32-byte digest, so it can never be
  *  mistaken for a genuine payloadHash match. */
@@ -144,10 +160,11 @@ export async function verifyReceipt(
   expectedAttester?: Address,
   opts?: VerifyOptions,
 ): Promise<ReceiptVerdict> {
-  // Explicit-only: "archival" must be asked for by name. Any other/omitted
-  // value (including a hostile non-string) falls back to "act" — the
-  // freshness-gated default — never to "archival".
-  const mode: VerifyMode = opts?.mode === "archival" ? "archival" : "act";
+  // Explicit-only: "archival" must be asked for by name, as an OWN property
+  // of opts (never inherited — see wantsArchivalMode). Any other/omitted
+  // value (including a hostile non-string, or a polluted Object.prototype)
+  // falls back to "act" — the freshness-gated default — never to "archival".
+  const mode: VerifyMode = wantsArchivalMode(opts) ? "archival" : "act";
 
   // FAIL-CLOSED on a hostile/untyped receivedBody (null, a number, an
   // already-parsed object/array, undefined, a boolean, ...) — keccak256
@@ -254,10 +271,28 @@ export async function verifyReceipt(
   // `attesterMatch` is undefined when no expectedAttester was given (no
   // comparison was made), and `verified` requires attesterMatch === true — so
   // omitting the attester yields verified:false, not a silent pass.
-  const attesterMatch =
-    expectedAttester == null
-      ? undefined
-      : recoveredSigner?.toLowerCase() === expectedAttester.toLowerCase();
+  //
+  // FAIL-CLOSED on a HOSTILE expectedAttester (a number, object, array,
+  // null-prototype object, Symbol, or anything whose toLowerCase/toString
+  // throws) — `expectedAttester` is an untyped third argument at runtime and
+  // `.toLowerCase()` throws on all of the above. That must never escape as an
+  // uncaught TypeError, and it must NOT be conflated with the omitted case:
+  // hostileAttester forces attesterMatch=false (a definite mismatch), never
+  // `undefined` ("no attester was pinned") — collapsing the two would quietly
+  // turn a caller error into the fail-open case 0.2.0 already closed.
+  let attesterMatch: boolean | undefined;
+  let hostileAttester = false;
+  if (expectedAttester == null) {
+    attesterMatch = undefined;
+  } else {
+    try {
+      attesterMatch =
+        recoveredSigner?.toLowerCase() === expectedAttester.toLowerCase();
+    } catch {
+      attesterMatch = false;
+      hostileAttester = true;
+    }
+  }
 
   // The ONLY thing "archival" mode sets aside is the expiry check — hash,
   // signature, domain, and pinned-attester all still gate `verified` exactly
@@ -295,9 +330,11 @@ export async function verifyReceipt(
             ? "signature did not recover to the receipt's publisher under the consensus domain; do not act"
             : mode === "act" && expired
               ? "receipt deadline has passed (expired); re-fetch before acting"
-              : expectedAttester == null
-                ? "bytes and signature are valid, but no expectedAttester was pinned — refusing to verify closed by default; pass the attester address you trust as the third argument to verifyReceipt() to get verified=true"
-                : `the signature recovered to the receipt's publisher under the consensus domain, but that signer is not the expected attester (${expectedAttester}) — do not act`,
+              : hostileAttester
+                ? "expectedAttester is not a usable value (comparison threw — not a valid address) — fail-closed; do not act"
+                : expectedAttester == null
+                  ? "bytes and signature are valid, but no expectedAttester was pinned — refusing to verify closed by default; pass the attester address you trust as the third argument to verifyReceipt() to get verified=true"
+                  : `the signature recovered to the receipt's publisher under the consensus domain, but that signer is not the expected attester (${expectedAttester}) — do not act`,
   };
 }
 
@@ -352,7 +389,7 @@ export async function verifyEmbeddedAttestation(
   expectedAttester?: Address,
   opts?: VerifyOptions,
 ): Promise<ReceiptVerdict> {
-  const mode: VerifyMode = opts?.mode === "archival" ? "archival" : "act";
+  const mode: VerifyMode = wantsArchivalMode(opts) ? "archival" : "act";
   const headerValue = Array.isArray(attestationHeader)
     ? attestationHeader[0]
     : attestationHeader;

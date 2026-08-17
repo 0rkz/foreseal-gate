@@ -699,3 +699,189 @@ test("verifyEmbeddedAttestation: attestationHeader as string[] (Node IncomingHtt
   assert.equal(empty.verified, false);
   assert.match(empty.reason, /no or unparseable X-BYTE-Attestation header/i);
 });
+
+// ── prototype-pollution pinning: opts.mode must be an OWN property ───────────
+//
+// A polluted `Object.prototype.mode = "archival"` must never flip a caller
+// that passes a plain `{}` (or omits opts entirely) into archival mode.
+// `opts?.mode` reads through the prototype chain and cannot tell "own
+// property" from "inherited garbage" — wantsArchivalMode() fixes that with an
+// explicit hasOwnProperty check. Every test here restores Object.prototype in
+// a `finally` so the pollution can never leak into another test.
+
+test("prototype pollution: Object.prototype.mode='archival' must NOT flip a plain {} opts into archival mode", async () => {
+  try {
+    (Object.prototype as Record<string, unknown>).mode = "archival";
+
+    const producer = new AttestationProducer({ signer: signerFromKey(KEY), ttlS: -10 });
+    const body = JSON.stringify({ ok: true, n: 100 });
+    const receipt = await producer.signBody(body);
+    const attester = producer.attesterAddress() as `0x${string}`;
+
+    const v = await verifyReceipt(body, receipt, attester, {});
+    assert.equal(
+      v.mode,
+      "act",
+      "a plain {} opts object must resolve to 'act' despite the polluted prototype",
+    );
+    assert.equal(
+      v.verified,
+      false,
+      "an expired receipt must still fail closed — pollution must not flip it to archival",
+    );
+  } finally {
+    delete (Object.prototype as Record<string, unknown>).mode;
+  }
+});
+
+test("prototype pollution: a wire-shaped {\"__proto__\":{\"mode\":\"archival\"}} payload merged through a naive deep-merge must NOT flip archival mode", async () => {
+  // A realistic gadget: JSON.parse gives an object with an OWN property
+  // literally named "__proto__" (JSON.parse does not special-case it — the
+  // object's real prototype is untouched). A naive recursive deep-merge that
+  // then does `target[key] = ...` for key="__proto__" DOES trigger the
+  // inherited Object.prototype.__proto__ setter, and recursing into it lets a
+  // nested "mode" key land on the GLOBAL Object.prototype. This is the same
+  // class of bug as the classic lodash-merge / minimist prototype-pollution
+  // CVEs — reproduced here to prove the gadget, not just assert the fix.
+  function naiveDeepMerge(
+    target: Record<string, unknown>,
+    source: Record<string, unknown>,
+  ): Record<string, unknown> {
+    for (const key in source) {
+      const val = source[key];
+      if (val !== null && typeof val === "object" && !Array.isArray(val)) {
+        // `target[key]` for key="__proto__" reads through the inherited
+        // accessor and returns target's actual prototype (Object.prototype
+        // for a plain {}) — recursing into THAT is what lets the nested
+        // "mode" key land on the global prototype below.
+        naiveDeepMerge(target[key] as Record<string, unknown>, val as Record<string, unknown>);
+      } else {
+        target[key] = val;
+      }
+    }
+    return target;
+  }
+
+  try {
+    const gadget = JSON.parse('{"__proto__":{"mode":"archival"}}');
+    naiveDeepMerge({}, gadget);
+    assert.equal(
+      (Object.prototype as Record<string, unknown>).mode,
+      "archival",
+      "sanity: the gadget must actually have polluted Object.prototype for this test to mean anything",
+    );
+
+    const producer = new AttestationProducer({ signer: signerFromKey(KEY), ttlS: -10 });
+    const body = JSON.stringify({ ok: true, n: 101 });
+    const receipt = await producer.signBody(body);
+    const attester = producer.attesterAddress() as `0x${string}`;
+
+    const v = await verifyReceipt(body, receipt, attester, {});
+    assert.equal(v.mode, "act");
+    assert.equal(
+      v.verified,
+      false,
+      "the polluted prototype must not flip an expired receipt to archival-verified",
+    );
+  } finally {
+    delete (Object.prototype as Record<string, unknown>).mode;
+  }
+});
+
+test("prototype pollution guard also applies to verifyEmbeddedAttestation's mode read", async () => {
+  try {
+    (Object.prototype as Record<string, unknown>).mode = "archival";
+
+    const producer = new AttestationProducer({ signer: signerFromKey(KEY), ttlS: -10 });
+    const body = JSON.stringify({ ok: true, n: 102 });
+    const receipt = await producer.signBody(body);
+    const header = JSON.stringify(receipt);
+    const attester = producer.attesterAddress() as `0x${string}`;
+
+    const v = await verifyEmbeddedAttestation(body, header, attester, {});
+    assert.equal(v.mode, "act");
+    assert.equal(v.verified, false);
+  } finally {
+    delete (Object.prototype as Record<string, unknown>).mode;
+  }
+});
+
+test("prototype pollution guard does not break the legitimate explicit { mode: 'archival' } opt-in", async () => {
+  // Do-not-over-guard check: an honest, own-property { mode: "archival" }
+  // must still work exactly as before, with no ambient pollution present.
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY), ttlS: -10 });
+  const body = JSON.stringify({ ok: true, n: 103 });
+  const receipt = await producer.signBody(body);
+  const attester = producer.attesterAddress() as `0x${string}`;
+
+  const v = await verifyReceipt(body, receipt, attester, { mode: "archival" });
+  assert.equal(v.mode, "archival");
+  assert.equal(v.verified, true, v.reason);
+  assert.equal(v.assertion, "provenance-only-timeless");
+});
+
+// ── hostile expectedAttester: the unfuzzed third argument ────────────────────
+//
+// expectedAttester is an untyped runtime value. `.toLowerCase()` on anything
+// but a string throws — that must fail closed, never escape as an uncaught
+// TypeError, and never be conflated with "expectedAttester omitted" (a
+// hostile value is a definite mismatch, not "no attester was pinned").
+
+test("hostile expectedAttester (number, object, array, Symbol, throwing-toLowerCase, empty string) → verified=false, NEVER throws, in BOTH modes", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY) });
+  const body = JSON.stringify({ ok: true, n: 200 });
+  const receipt = await producer.signBody(body);
+
+  const throwingToLowerCase = {
+    toLowerCase() {
+      throw new Error("evil toLowerCase");
+    },
+  };
+
+  const hostileAttesters: unknown[] = [
+    42,
+    { addr: "0xabc" },
+    ["0xabc"],
+    Symbol("evil"),
+    throwingToLowerCase,
+    "",
+  ];
+
+  for (const hostile of hostileAttesters) {
+    const act = await verifyReceipt(body, receipt, hostile as never);
+    assert.equal(
+      act.verified,
+      false,
+      `act mode: expected verified=false for expectedAttester=${String(hostile)}`,
+    );
+
+    const archival = await verifyReceipt(body, receipt, hostile as never, {
+      mode: "archival",
+    });
+    assert.equal(
+      archival.verified,
+      false,
+      `archival mode: expected verified=false for expectedAttester=${String(hostile)}`,
+    );
+  }
+});
+
+test("hostile expectedAttester is reported distinctly — never conflated with 'no expectedAttester was pinned'", async () => {
+  const producer = new AttestationProducer({ signer: signerFromKey(KEY) });
+  const body = JSON.stringify({ ok: true, n: 201 });
+  const receipt = await producer.signBody(body);
+
+  const v = await verifyReceipt(body, receipt, 42 as never);
+  assert.equal(v.verified, false);
+  assert.equal(
+    v.attesterMatch,
+    false,
+    "a hostile attester must be a definite mismatch (false), not 'undefined' (no attester pinned)",
+  );
+  assert.doesNotMatch(
+    v.reason,
+    /no expectedAttester was pinned/i,
+    "a hostile attester must not be reported as the omitted-attester case",
+  );
+  assert.match(v.reason, /not a usable value|fail-closed/i);
+});

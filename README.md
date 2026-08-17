@@ -71,10 +71,10 @@ interface TrustMiddlewareConfig {
 
 | Tier | Who signs | What it proves |
 |---|---|---|
-| **delivery-integrity** (default) | the PayPerByte middleware attester key | *"PayPerByte delivered exactly these bytes at time T, tamper-evident in transit."* The recovered signer is the PPB attester. |
+| **delivery-integrity** (default) | the middleware's own attestation key (`attestationKey` / `X402_MIDDLEWARE_ATTESTATION_KEY`) — set by whoever deploys this middleware | *"The holder of this key signed exactly these bytes — tamper-evident, valid until a signer-chosen deadline."* The recovered signer is whoever configured the key, not automatically PayPerByte. |
 | **provenance** (opt-in) | **your** key (`providerSigner`) | *"This provider vouches these bytes are theirs."* The recovered signer is you. |
 
-We can't attest to the **provenance** of data we didn't produce — so delivery-integrity is sold as exactly what it is (a signed, timestamped receipt of *what was served*, tamper-evident). Bring your own key for the stronger provenance claim. **Never market delivery-integrity as provenance.**
+The delivery-integrity tier cannot speak to the **provenance** of data it did not produce — so it is sold as exactly what it is: a signed receipt over *what was served*, tamper-evident. Note what it does **not** carry: there is no signed observation time. The only temporal field is a `deadline` the signer chooses freely, so a receipt supports *"valid until D"* — never *"observed at T"*. Establishing when bytes existed requires an external existence-in-time anchor, which this library does not provide. Bring your own key for the stronger provenance claim. **Never market delivery-integrity as provenance, and never as proof of when.**
 
 ```ts
 import { privateKeyToAccount } from "viem/accounts";

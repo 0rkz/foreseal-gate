@@ -156,6 +156,18 @@ There is no way to reach the archival answer by accident: it requires literally 
 
 **What archival mode still cannot prove:** *when* the bytes were observed. The receipt's only temporal field is `deadline` — a signer-chosen expiry set at signing time — not a signed record of when the payload existed. There is no signed timestamp in this format. If you need to prove a receipt existed *before* some external date (an existence-in-time claim, not just an authenticity claim), you need an independent anchor outside this package — e.g. publishing the receipt hash to a public timestamping service or an append-only log — this package only ever answers "who signed these bytes," never "and at what point in time did they do it."
 
+## Hybrid post-quantum stamp (opt-in)
+
+The classical receipt is an EIP-712 secp256k1 signature. You can add a second signature, ML-DSA-65 (FIPS 204), over the same stamp. A buyer who pins the PQ key then no longer depends on secp256k1 alone. The classical `X-BYTE-Attestation` header does not change, and existing verifiers keep working.
+
+- **Producer:** set `pqAttestationKey` (an ML-DSA-65 PKCS#8 PEM string or a `KeyObject`). In the delivery tier you can instead set `X402_MIDDLEWARE_ATTESTATION_PQ_KEY_FILE` to a PEM file path. Signing uses `node:crypto` and **needs Node 24.6.0 or later**. A configured key that cannot be loaded throws at construction.
+- **Wire:** each 200 also carries `X-BYTE-Attestation-PQ: {"v":1,"alg":"ML-DSA-65","kid":"…","sig":"<base64url>"}`, about 4.5 KB. The signed message is `"BYTE-Attestation-PQ/v1" ‖ 0x00 ‖ <the 32-byte EIP-712 digest the secp256k1 key signs>`.
+- **Public key:** it is published out of band in the manifest entry (`receipt.pq.publicKey`, base64url, 1,952 bytes) and never sent per response.
+- **Browser buyers:** if your host sets its own `Access-Control-Expose-Headers`, add `X-BYTE-Attestation-PQ` to it. Otherwise a browser buyer that pins the key never sees the header and always gets `pq_missing`.
+- **Buyer:** pin that key and call `verifyHybridReceipt(body, attestationHeader, pqHeader, { expectedAttester, pqPublicKey })`, or pass `{ pq: { publicKey, header } }` to `verifyReceipt` / `verifyEmbeddedAttestation`. With a PQ key pinned, the result is `verified:false` if the PQ header is missing, malformed, from another key or invalid. Without a pin, the verdict is the classical one, exactly as before.
+- **Verifying uses `@noble/post-quantum`**, an optional peer dependency (`npm i @noble/post-quantum@0.8.0`) that runs on Node 20.19 or later. If you pin a key without installing it, the result is `verified:false` (`pq_lib_missing`).
+- `@noble/post-quantum` has no independent audit yet. That is one reason this is a hybrid next to the classical signature and never replaces it. Like the classical receipt, it covers authenticity and tamper-evidence of the bytes, never their correctness.
+
 ## Fail-closed by design
 
 - **Facilitator unreachable → 503.** Paid routes fail closed and are **never** served free while the x402 facilitator is down. The middleware retries the facilitator handshake in the background; until it's ready, every paid request gets a 503.
@@ -189,6 +201,9 @@ app.get("/.well-known/x402.json", (_req, res) => {
 ```
 
 ## Changelog
+
+**Unreleased**
+- **New, non-breaking: opt-in hybrid post-quantum stamp.** It adds `X-BYTE-Attestation-PQ` (ML-DSA-65) next to the unchanged classical receipt, plus `verifyHybridReceipt` and a `pq` option on `verifyReceipt` / `verifyEmbeddedAttestation`, and publishes the key in the manifest's `receipt.pq`. See [Hybrid post-quantum stamp](#hybrid-post-quantum-stamp-opt-in). Without a PQ key or pin, behaviour is byte-identical to 0.3.0.
 
 **0.3.0**
 - **New, non-breaking: opt-in `archival` mode** on `verifyReceipt` and `verifyEmbeddedAttestation` (`{ mode: "archival" }`), plus a separately-named `verifyProvenance(...)` convenience export. Answers the timeless provenance question ("did this key sign these exact bytes, ever?") instead of the default freshness-gated question ("is this safe to act on now?") — see [Two different questions](#two-different-questions-safe-to-act-now-vs-did-this-key-sign-this-ever) above. Default behavior (no `opts`, or any `mode` other than the literal `"archival"`) is byte-identical to 0.2.0 — every 0.2.0 test still passes unchanged. `ReceiptVerdict` gained `mode` and `assertion` fields so a verdict is self-describing and can't be misread later as the other question's answer.

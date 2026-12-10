@@ -17,6 +17,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import express from "express";
 import type { AddressInfo } from "node:net";
+import { generateKeyPairSync } from "node:crypto";
 import { keccak256 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { trustMiddleware } from "../src/express/index.js";
@@ -688,5 +689,119 @@ test("discovery.list → a manifest entry under the provider's name", async () =
   } finally {
     handler.stop();
     up.close();
+  }
+});
+
+// ── hybrid post-quantum stamp (ML-DSA-65) over the wire ──────────────────────
+
+// Signing needs node:crypto ML-DSA (Node >= 24.6); skipped visibly below that.
+const ML_DSA_SKIP: string | false = (() => {
+  try {
+    generateKeyPairSync("ml-dsa-65");
+    return false;
+  } catch {
+    return `ML-DSA signing needs Node >= 24.6.0 (this is ${process.version})`;
+  }
+})();
+
+test("paid GET with a PQ key → X-BYTE-Attestation AND X-BYTE-Attestation-PQ; hybrid verify passes on the wire bytes", { skip: ML_DSA_SKIP }, async () => {
+  const { verifyHybridReceipt, fromBase64Url } = await import("../src/core/index.js");
+  const pqPem = generateKeyPairSync("ml-dsa-65").privateKey.export({ format: "pem", type: "pkcs8" }) as string;
+  const up = await startUpstream({ asset: "ETH", price: 3100 });
+  const upBad = await startUpstream({ verdict: 123 });
+  const fac = await startFacilitator();
+  const handler = trustMiddleware({
+    upstream: up.url,
+    price: { perCallUsdc: "0.01" },
+    payTo: PAY_TO,
+    network: NETWORK,
+    facilitatorUrl: fac.url,
+    attestationKey: PPB_KEY,
+    pqAttestationKey: pqPem,
+    discovery: { list: true, name: "PQ Quotes", description: "d", category: "financial" },
+  });
+  const badHandler = trustMiddleware({
+    upstream: upBad.url,
+    price: { perCallUsdc: "0.01" },
+    payTo: PAY_TO,
+    network: NETWORK,
+    facilitatorUrl: fac.url,
+    attestationKey: PPB_KEY,
+    pqAttestationKey: pqPem,
+    schema: { type: "object", required: ["verdict"], properties: { verdict: { type: "string" } } },
+  });
+  const app = await startApp(handler);
+  const badApp = await startApp(badHandler);
+  try {
+    await waitFor(async () => (await fetch(`${app.url}/wrapped/`)).status === 402);
+    await waitFor(async () => (await fetch(`${badApp.url}/wrapped/`)).status === 402);
+
+    // unpaid 402: neither stamp
+    const unpaid = await fetch(`${app.url}/wrapped/`);
+    assert.equal(unpaid.status, 402);
+    assert.equal(unpaid.headers.get("x-byte-attestation-pq"), null, "no PQ stamp on a 402");
+
+    const r = await paidGet(`${app.url}/wrapped/`);
+    assert.equal(r.status, 200);
+    const text = await r.text();
+    const classical = r.headers.get("x-byte-attestation");
+    const pq = r.headers.get("x-byte-attestation-pq");
+    assert.ok(classical && pq, "paid 200 must carry both stamps");
+
+    // The buyer pins the key from the OUT-OF-BAND manifest, never the response.
+    const entry = handler.manifestEntry("https://acme.example/pq");
+    assert.equal(entry?.receipt?.pq?.header, "X-BYTE-Attestation-PQ");
+    assert.equal(entry?.receipt?.pq?.alg, "ML-DSA-65");
+    assert.equal(fromBase64Url(entry!.receipt!.pq!.publicKey)!.length, 1952);
+    const expected = privateKeyToAccount(PPB_KEY).address;
+    const v = await verifyHybridReceipt(text, classical, pq, {
+      expectedAttester: expected,
+      pqPublicKey: entry!.receipt!.pq!.publicKey,
+    });
+    assert.equal(v.verified, true, v.reason);
+    assert.equal(v.pq?.kid, entry!.receipt!.pq!.kid);
+
+    // non-200 (schema violation): neither stamp
+    const bad = await paidGet(`${badApp.url}/wrapped/`);
+    assert.equal(bad.status, 502);
+    assert.equal(bad.headers.get("x-byte-attestation"), null);
+    assert.equal(bad.headers.get("x-byte-attestation-pq"), null, "no PQ stamp on a non-200");
+  } finally {
+    handler.stop();
+    badHandler.stop();
+    up.close();
+    upBad.close();
+    fac.close();
+    app.close();
+    badApp.close();
+  }
+});
+
+test("paid GET WITHOUT a PQ key → no X-BYTE-Attestation-PQ header; manifest has no pq block", async () => {
+  const up = await startUpstream({ ok: true });
+  const fac = await startFacilitator();
+  const handler = trustMiddleware({
+    upstream: up.url,
+    price: { perCallUsdc: "0.01" },
+    payTo: PAY_TO,
+    network: NETWORK,
+    facilitatorUrl: fac.url,
+    attestationKey: PPB_KEY,
+    discovery: { list: true, name: "Classical", description: "d", category: "financial" },
+  });
+  const app = await startApp(handler);
+  try {
+    await waitFor(async () => (await fetch(`${app.url}/wrapped/`)).status === 402);
+    const r = await paidGet(`${app.url}/wrapped/`);
+    assert.equal(r.status, 200);
+    await r.text();
+    assert.ok(r.headers.get("x-byte-attestation"));
+    assert.equal(r.headers.get("x-byte-attestation-pq"), null);
+    assert.equal(handler.manifestEntry("https://acme.example/c")?.receipt?.pq, undefined);
+  } finally {
+    handler.stop();
+    up.close();
+    fac.close();
+    app.close();
   }
 });

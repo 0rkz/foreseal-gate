@@ -28,6 +28,7 @@ import {
 } from "viem";
 import type { AttestationDomain, ByteAttestation } from "./types.js";
 import { PAYLOAD_ATTESTATION_TYPES, buildDomain } from "./attestation.js";
+import { verifyPqLeg, type PqVerdict } from "./pq.js";
 
 /**
  * Whether a receipt's stated domain diverges from the consensus one. A receipt
@@ -76,6 +77,21 @@ export interface VerifyOptions {
    *  question and sets aside ONLY the expiry check; every other fail-closed
    *  check (hash, signature, domain, pinned attester) still applies. */
   mode?: VerifyMode;
+  /** Hybrid post-quantum check. Passing this (as an OWN property) REQUIRES a
+   *  valid ML-DSA-65 signature from the pinned key: a missing, malformed,
+   *  wrong-key or bad X-BYTE-Attestation-PQ header — or an unusable
+   *  `publicKey` — gives verified:false. Omit it and the verdict is the
+   *  classical one, exactly as before. */
+  pq?: PqVerifyOptions;
+}
+
+export interface PqVerifyOptions {
+  /** The publisher's ML-DSA-65 public key you trust (raw 1,952 bytes, or
+   *  base64url as published in the discovery manifest `receipt.pq.publicKey`).
+   *  Never take this from the response itself. */
+  publicKey: Uint8Array | string;
+  /** The X-BYTE-Attestation-PQ header value as received. */
+  header: string | string[] | null | undefined;
 }
 
 export interface ReceiptVerdict {
@@ -113,6 +129,9 @@ export interface ReceiptVerdict {
    *  archival `verified:true` actually promises. */
   expired: boolean;
   reason: string;
+  /** The PQ leg — present only when `opts.pq` was passed. When present,
+   *  `verified` requires `pq.verified`. */
+  pq?: PqVerdict;
 }
 
 function toBytes(received: Uint8Array | string): Uint8Array {
@@ -175,11 +194,83 @@ function wantsArchivalMode(opts: VerifyOptions | undefined): boolean {
  *  mistaken for a genuine payloadHash match. */
 const NO_HASH = "0x" as Hex;
 
+/** The PQ request read from `opts`, guarded like `mode`: only an OWN `pq`
+ *  property counts (a polluted Object.prototype.pq is ignored). A hostile
+ *  `opts`/`pq` that throws on read is treated as "PQ requested, key unusable"
+ *  — fail closed, never a silent downgrade to classical. */
+type PqRequest =
+  | { requested: false }
+  | { requested: true; publicKey: unknown; header: unknown };
+
+function readPqRequest(opts: VerifyOptions | undefined): PqRequest {
+  let has = false;
+  try {
+    has = opts != null && HAS_OWN.call(opts, "pq");
+  } catch {
+    return { requested: true, publicKey: undefined, header: undefined };
+  }
+  if (!has) return { requested: false };
+  try {
+    const pq = (opts as VerifyOptions).pq as unknown;
+    if (pq == null || typeof pq !== "object") {
+      return { requested: true, publicKey: undefined, header: undefined };
+    }
+    const publicKey = HAS_OWN.call(pq, "publicKey")
+      ? (pq as PqVerifyOptions).publicKey
+      : undefined;
+    const header = HAS_OWN.call(pq, "header") ? (pq as PqVerifyOptions).header : undefined;
+    return { requested: true, publicKey, header };
+  } catch {
+    return { requested: true, publicKey: undefined, header: undefined };
+  }
+}
+
 /**
  * Verify a receipt against the exact bytes received. Pass the raw response body
  * (string or Uint8Array) and the parsed X-BYTE-Attestation header object.
+ *
+ * Hybrid PQ: pass `opts.pq = { publicKey, header }` to ALSO require the
+ * X-BYTE-Attestation-PQ signature from the pinned ML-DSA-65 key. Then
+ * `verified` = classical verified AND PQ verified.
  */
 export async function verifyReceipt(
+  receivedBody: Uint8Array | string,
+  receipt: ByteAttestation,
+  expectedAttester?: Address,
+  opts?: VerifyOptions,
+): Promise<ReceiptVerdict> {
+  const pqReq = readPqRequest(opts);
+  const classical = await verifyClassical(receivedBody, receipt, expectedAttester, opts);
+  if (!pqReq.requested) return classical;
+
+  let fields: { publisher: string; payloadHash: string; payloadLength: number | bigint; deadline: number | bigint };
+  try {
+    fields = {
+      publisher: receipt.publisher,
+      payloadHash: receipt.payloadHash,
+      payloadLength: receipt.payloadLength,
+      deadline: receipt.deadline,
+    };
+  } catch {
+    fields = { publisher: "", payloadHash: "", payloadLength: -1, deadline: -1 };
+  }
+  const pq = await verifyPqLeg(pqReq.publicKey, pqReq.header, buildDomain(), fields);
+  const verified = classical.verified && pq.verified;
+  return {
+    ...classical,
+    verified,
+    assertion: verified ? classical.assertion : "not-verified",
+    reason: !classical.verified
+      ? classical.reason
+      : verified
+        ? `${classical.reason}; hybrid: ${pq.reason}`
+        : `classical receipt is valid, but the PQ check failed: ${pq.reason}`,
+    pq,
+  };
+}
+
+/** The classical (EIP-712 secp256k1) verdict — unchanged from 0.3.0. */
+async function verifyClassical(
   receivedBody: Uint8Array | string,
   receipt: ByteAttestation,
   expectedAttester?: Address,
@@ -434,7 +525,60 @@ export async function verifyEmbeddedAttestation(
       signerMatch: false,
       expired: false,
       reason: "no or unparseable X-BYTE-Attestation header — fail-closed",
+      ...(readPqRequest(opts).requested
+        ? {
+            pq: {
+              verified: false,
+              code: "pq_stamp_invalid" as const,
+              reason: "no classical receipt to bind the PQ signature to — fail-closed",
+            },
+          }
+        : {}),
     };
   }
   return verifyReceipt(receivedBody, receipt, expectedAttester, opts);
+}
+
+/** Options for {@link verifyHybridReceipt}. */
+export interface HybridVerifyOptions {
+  /** The classical attester address you trust (as for verifyReceipt). */
+  expectedAttester?: Address;
+  /** The ML-DSA-65 public key you trust (raw bytes or base64url). REQUIRED:
+   *  omitting it is verified:false, never a classical-only pass. */
+  pqPublicKey: Uint8Array | string;
+  mode?: VerifyMode;
+}
+
+/**
+ * Hybrid verify-before-act in one call: the X-BYTE-Attestation receipt AND the
+ * X-BYTE-Attestation-PQ signature from the pinned ML-DSA-65 key must both hold.
+ * NEVER throws. Missing/unusable `pqPublicKey`, a missing or bad PQ header, or
+ * any classical failure → verified:false.
+ */
+export async function verifyHybridReceipt(
+  receivedBody: Uint8Array | string,
+  attestationHeader: string | string[] | null | undefined,
+  pqHeader: string | string[] | null | undefined,
+  options: HybridVerifyOptions,
+): Promise<ReceiptVerdict> {
+  let expectedAttester: Address | undefined;
+  let pqPublicKey: unknown;
+  let archival = false;
+  try {
+    if (options != null && typeof options === "object") {
+      expectedAttester = HAS_OWN.call(options, "expectedAttester")
+        ? options.expectedAttester
+        : undefined;
+      pqPublicKey = HAS_OWN.call(options, "pqPublicKey") ? options.pqPublicKey : undefined;
+      archival = HAS_OWN.call(options, "mode") && options.mode === "archival";
+    }
+  } catch {
+    pqPublicKey = undefined;
+    archival = false;
+  }
+  const opts: VerifyOptions = {
+    pq: { publicKey: pqPublicKey as Uint8Array | string, header: pqHeader },
+  };
+  if (archival) opts.mode = "archival";
+  return verifyEmbeddedAttestation(receivedBody, attestationHeader, expectedAttester, opts);
 }

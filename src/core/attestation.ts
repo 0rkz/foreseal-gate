@@ -20,6 +20,7 @@
 
 import { keccak256, type Hex } from "viem";
 import type { AttestationDomain, ByteAttestation, Signer } from "./types.js";
+import { signPqStamp, type PqAttestation, type PqSigner } from "./pq.js";
 
 // ── domain (BYTE Library PayloadAttestation) — VERBATIM from the gateway ──────
 /** Consensus-critical — NEVER rename or override. */
@@ -48,6 +49,26 @@ export interface AttestationProducerConfig {
   signer: Signer;
   domain?: Partial<Omit<AttestationDomain, "name">>;
   ttlS?: number;
+  /** Optional ML-DSA-65 signer for the hybrid PQ stamp (see ./pq.ts). When set,
+   *  every stamp ALSO carries an X-BYTE-Attestation-PQ signature over the same
+   *  EIP-712 digest. When absent, stamps are byte-identical to before. */
+  pqSigner?: PqSigner;
+}
+
+/** A configured PQ signer failed at request time. The engine maps it to a 503
+ *  with no receipt (never a classical-only downgrade, never the internal error
+ *  text on the wire). */
+export class PqSignError extends Error {
+  constructor(cause: unknown) {
+    super(`[pq] ML-DSA-65 signing failed: ${cause instanceof Error ? cause.message : String(cause)}`);
+    this.name = "PqSignError";
+  }
+}
+
+/** A classical receipt plus, when a PQ signer is configured, its PQ stamp. */
+export interface HybridStamp {
+  receipt: ByteAttestation;
+  pq: PqAttestation | null;
 }
 
 /**
@@ -77,11 +98,21 @@ export class AttestationProducer {
   private readonly signer: Signer;
   private readonly domain: AttestationDomain;
   private readonly ttlS: number;
+  private readonly pqSigner: PqSigner | null;
 
   constructor(cfg: AttestationProducerConfig) {
     this.signer = cfg.signer;
     this.domain = buildDomain(cfg.domain);
     this.ttlS = cfg.ttlS ?? DEFAULT_TTL_S;
+    this.pqSigner = cfg.pqSigner ?? null;
+  }
+
+  /** The PQ signer's kid and raw public key (for out-of-band publication), or
+   *  null when no PQ signer is configured. */
+  pqPublicInfo(): { kid: string; publicKey: Uint8Array } | null {
+    return this.pqSigner
+      ? { kid: this.pqSigner.kid, publicKey: this.pqSigner.publicKey }
+      : null;
   }
 
   /** The address a buyer should expect to recover from this producer's receipts. */
@@ -120,6 +151,24 @@ export class AttestationProducer {
       deadline,
       signature,
     };
+  }
+
+  /**
+   * Sign the classical receipt and, if configured, the PQ stamp over the SAME
+   * fields (same deadline). The PQ signature is made after the classical one
+   * from the receipt it returned, so both cover identical values.
+   */
+  async signStamp(bodyBytes: Uint8Array): Promise<HybridStamp> {
+    const receipt = await this.signCanonicalBytes(bodyBytes);
+    let pq: PqAttestation | null = null;
+    if (this.pqSigner) {
+      try {
+        pq = signPqStamp(this.pqSigner, this.domain, receipt);
+      } catch (err) {
+        throw new PqSignError(err);
+      }
+    }
+    return { receipt, pq };
   }
 
   /** Sign a pre-serialized string body WITHOUT re-serializing — so the buyer's

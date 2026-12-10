@@ -8,6 +8,17 @@
 
 import type { Hex, Address } from "viem";
 
+/** A node:crypto private `KeyObject`, described structurally so this package's
+ *  published types do not depend on @types/node. */
+export interface PqPrivateKeyObject {
+  readonly type: string;
+  readonly asymmetricKeyType?: string;
+}
+
+/** An ML-DSA-65 private key for the hybrid PQ stamp: a PKCS#8 PEM string or a
+ *  node:crypto `KeyObject`. */
+export type PqPrivateKeyInput = string | PqPrivateKeyObject;
+
 /** EIP-712 PayloadAttestation domain — the consensus-critical "BYTE Library" one.
  *  Mirrors x402-gateway/src/lib/attestation.ts:44-49 VERBATIM so the receipt is
  *  verifiable by Phase 0 `verify()`. */
@@ -102,6 +113,14 @@ export interface TrustMiddlewareConfig {
   /** The PPB delivery-tier attester key (hex private key). Defaults to the
    *  X402_MIDDLEWARE_ATTESTATION_KEY env. Required for the 'delivery' tier. */
   attestationKey?: string;
+  /** Optional ML-DSA-65 private key (PKCS#8 PEM string or node:crypto
+   *  KeyObject) for the hybrid post-quantum stamp: when set, each receipt also
+   *  carries an `X-BYTE-Attestation-PQ` signature over the same stamp. Needs
+   *  Node >= 24.6.0 (node:crypto ML-DSA). In the 'delivery' tier it defaults to
+   *  the PEM file named by the X402_MIDDLEWARE_ATTESTATION_PQ_KEY_FILE env.
+   *  A configured key that cannot be loaded throws at construction (fail
+   *  closed). Unset = classical receipts only, unchanged. */
+  pqAttestationKey?: PqPrivateKeyInput;
   /** USDC token contract on the settlement chain. Defaults per known network. */
   usdcAddress?: Hex;
   /** USDC EIP-712 domain name/version (Centre USDC = "USD Coin"/"2"). */

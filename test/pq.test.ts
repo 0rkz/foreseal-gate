@@ -1,7 +1,7 @@
 /**
  * Hybrid post-quantum stamp (ML-DSA-65 next to EIP-712).
  *
- * Signing is node:crypto (needs Node >= 24.6); verifying is @noble/post-quantum,
+ * Signing is node:crypto (needs Node >= 24.15); verifying is @noble/post-quantum,
  * so every positive case here is also a cross-implementation check
  * (node:crypto-signed, noble-verified).
  *
@@ -52,12 +52,14 @@ function mlDsaKey(): KeyObject {
   return generateKeyPairSync("ml-dsa-65").privateKey;
 }
 
-// This file is the SIGNING suite: it needs node:crypto ML-DSA (Node >= 24.6).
-// On an older Node every test here is skipped VISIBLY; the verify-only path
-// (the engines floor, Node >= 20.19) is covered by test/pq-vector.test.ts.
+// This file is the SIGNING suite: it needs node:crypto ML-DSA and its
+// raw-public key export (Node >= 24.15). On an older Node every test here is
+// skipped VISIBLY; the verify-only path (the engines floor, Node >= 20.19) is
+// covered by test/pq-vector.test.ts. Keygen alone passes on 24.6-24.14, so the
+// probe also exports raw-public, as the signer does.
 const ML_DSA_SIGNING = (() => {
   try {
-    generateKeyPairSync("ml-dsa-65");
+    generateKeyPairSync("ml-dsa-65").publicKey.export({ format: "raw-public" });
     return true;
   } catch {
     return false;
@@ -65,7 +67,7 @@ const ML_DSA_SIGNING = (() => {
 })();
 const SKIP: string | false = ML_DSA_SIGNING
   ? false
-  : `ML-DSA signing needs Node >= 24.6.0 (this is ${process.version})`;
+  : `ML-DSA signing needs Node >= 24.15.0 (this is ${process.version})`;
 const test = (name: string, fn: () => unknown): void => {
   nodeTest(name, { skip: SKIP }, fn as () => void);
 };

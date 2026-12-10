@@ -694,13 +694,15 @@ test("discovery.list → a manifest entry under the provider's name", async () =
 
 // ── hybrid post-quantum stamp (ML-DSA-65) over the wire ──────────────────────
 
-// Signing needs node:crypto ML-DSA (Node >= 24.6); skipped visibly below that.
+// Signing needs node:crypto ML-DSA and its raw-public key export (Node >= 24.15);
+// skipped visibly below that. Keygen alone passes on 24.6-24.14, so probe the
+// export too.
 const ML_DSA_SKIP: string | false = (() => {
   try {
-    generateKeyPairSync("ml-dsa-65");
+    generateKeyPairSync("ml-dsa-65").publicKey.export({ format: "raw-public" });
     return false;
   } catch {
-    return `ML-DSA signing needs Node >= 24.6.0 (this is ${process.version})`;
+    return `ML-DSA signing needs Node >= 24.15.0 (this is ${process.version})`;
   }
 })();
 

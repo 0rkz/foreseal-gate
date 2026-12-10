@@ -25,8 +25,9 @@
  * VERIFIER's own pin: a verifier that pins a PQ public key requires a valid PQ
  * signature, and anything else is verified=false.
  *
- * LIBRARIES. Signing uses node:crypto (OpenSSL), which has ML-DSA from Node
- * 24.6.0. Verifying uses @noble/post-quantum (an optional peer dependency,
+ * LIBRARIES. Signing uses node:crypto (OpenSSL): ML-DSA from Node 24.6.0, and
+ * the raw-public key export the signer needs from 24.15.0. Verifying uses
+ * @noble/post-quantum (an optional peer dependency,
  * loaded only when a PQ key is pinned), so verify-only buyers do not need
  * Node 24. @noble/post-quantum has no independent audit yet; that is one
  * reason this is a hybrid and never a replacement for the classical signature.

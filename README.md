@@ -160,7 +160,7 @@ There is no way to reach the archival answer by accident: it requires literally 
 
 The classical receipt is an EIP-712 secp256k1 signature. You can add a second signature, ML-DSA-65 (FIPS 204), over the same stamp. A buyer who pins the PQ key then no longer depends on secp256k1 alone. The classical `X-BYTE-Attestation` header does not change, and existing verifiers keep working.
 
-- **Producer:** set `pqAttestationKey` (an ML-DSA-65 PKCS#8 PEM string or a `KeyObject`). In the delivery tier you can instead set `X402_MIDDLEWARE_ATTESTATION_PQ_KEY_FILE` to a PEM file path. Signing uses `node:crypto` and **needs Node 24.6.0 or later**. A configured key that cannot be loaded throws at construction.
+- **Producer:** set `pqAttestationKey` (an ML-DSA-65 PKCS#8 PEM string or a `KeyObject`). In the delivery tier you can instead set `X402_MIDDLEWARE_ATTESTATION_PQ_KEY_FILE` to a PEM file path. Signing uses `node:crypto` and **needs Node 24.15.0 or later**. A configured key that cannot be loaded throws at construction.
 - **Wire:** each 200 also carries `X-BYTE-Attestation-PQ: {"v":1,"alg":"ML-DSA-65","kid":"…","sig":"<base64url>"}`, about 4.5 KB. The signed message is `"BYTE-Attestation-PQ/v1" ‖ 0x00 ‖ <the 32-byte EIP-712 digest the secp256k1 key signs>`.
 - **Public key:** it is published out of band in the manifest entry (`receipt.pq.publicKey`, base64url, 1,952 bytes) and never sent per response.
 - **Browser buyers:** if your host sets its own `Access-Control-Expose-Headers`, add `X-BYTE-Attestation-PQ` to it. Otherwise a browser buyer that pins the key never sees the header and always gets `pq_missing`.
@@ -216,6 +216,8 @@ app.get("/.well-known/x402.json", (_req, res) => {
 ## Framework-agnostic core
 
 Non-Express hosts can use the core directly: instantiate `TrustEngine`, gate it behind any x402 payment check, and call `engine.fulfill()` once payment is verified.
+
+**Settle only after `fulfill()` returns.** Settle the x402 payment only when `engine.fulfill()` has returned a `status` below 400. Never settle on a 502 or a 503 (for example `attestation_pq_unavailable`): the buyer got no data. The Express adapter already works this way.
 
 ```ts
 import { TrustEngine } from "@foreseal/gate/core";

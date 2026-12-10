@@ -116,7 +116,8 @@ export interface TrustMiddlewareConfig {
   /** Optional ML-DSA-65 private key (PKCS#8 PEM string or node:crypto
    *  KeyObject) for the hybrid post-quantum stamp: when set, each receipt also
    *  carries an `X-BYTE-Attestation-PQ` signature over the same stamp. Needs
-   *  Node >= 24.6.0 (node:crypto ML-DSA). In the 'delivery' tier it defaults to
+   *  Node >= 24.15.0 (node:crypto ML-DSA and its raw-public key export). In the
+   *  'delivery' tier it defaults to
    *  the PEM file named by the X402_MIDDLEWARE_ATTESTATION_PQ_KEY_FILE env.
    *  A configured key that cannot be loaded throws at construction (fail
    *  closed). Unset = classical receipts only, unchanged. */

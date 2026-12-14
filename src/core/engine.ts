@@ -334,7 +334,12 @@ export class TrustEngine {
     } catch (err) {
       if (err instanceof PqSignError) {
         // Configured PQ stamp could not be made: refuse (no receipt, no body),
-        // the same posture as the gateway. The internal error stays server-side.
+        // the same posture as the gateway. The internal error stays server-side:
+        // logged here (message only, no key material), never on the wire.
+        console.error(
+          `[foreseal-gate] FAIL CLOSED: ${err.message} — refusing to serve a paid ` +
+            "response without its X-BYTE-Attestation-PQ stamp",
+        );
         status = 503;
         const errBody = encodeJson({
           error: "attestation_pq_unavailable",

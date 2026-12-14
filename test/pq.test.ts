@@ -43,6 +43,7 @@ import {
   type PqSigner,
 } from "../src/core/index.js";
 import { __forcePqLibMissingForTests } from "../src/core/pq.js";
+import { nodeFloorHint } from "../src/core/pq-signer.js";
 
 const KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
 const OTHER_KEY =
@@ -376,6 +377,42 @@ test("pqSignerFromKey: PEM round-trip gives the same kid; wrong key types throw"
   assert.throws(() => pqSignerFromKey(mlDsa44), /ml-dsa-65/);
 });
 
+// Pure, so it runs on every Node (no skip).
+nodeTest("nodeFloorHint: the Node-version hint only below 24.15.0 (numeric compare)", () => {
+  for (const v of ["20.19.0", "22.23.4", "24.6.0", "24.9.0", "24.14.9"]) {
+    assert.ok(nodeFloorHint(v).endsWith(`needs Node >= 24.15.0; this is Node ${v}.`), v);
+  }
+  for (const v of ["24.15.0", "24.16.0", "25.0.0", "26.1.3"]) {
+    assert.equal(nodeFloorHint(v), "", v);
+  }
+});
+
+// Needs no ML-DSA, so it also runs below the floor: the hint shows there and
+// only there.
+nodeTest("pqSignerFromKey: a bad PEM is blamed on the Node version only below the floor", () => {
+  let msg = "";
+  try {
+    pqSignerFromKey("not a pem");
+  } catch (err) {
+    msg = (err as Error).message;
+  }
+  assert.match(msg, /could not load the ML-DSA-65 private key/);
+  if (nodeFloorHint() === "") assert.doesNotMatch(msg, /needs Node/);
+  else assert.match(msg, /needs Node >= 24\.15\.0/);
+});
+
+test("pqSignerFromKey: an ML-DSA PUBLIC-key PEM on this Node is not blamed on the Node version", () => {
+  const pub = generateKeyPairSync("ml-dsa-65").publicKey.export({ format: "pem", type: "spki" }) as string;
+  let msg = "";
+  try {
+    pqSignerFromKey(pub);
+  } catch (err) {
+    msg = (err as Error).message;
+  }
+  assert.match(msg, /could not load the ML-DSA-65 private key/);
+  assert.doesNotMatch(msg, /needs Node/);
+});
+
 test("engine: PQ key via config emits a pqReceipt; a bad configured key throws at construction", async () => {
   const base = {
     upstream: "http://127.0.0.1:9/feed",
@@ -453,7 +490,17 @@ test("engine: a PQ sign failure at request time → 503 attestation_pq_unavailab
     signer.sign = () => {
       throw new Error("INTERNAL-DETAIL-xyz");
     };
-    const r = await engine.fulfill({});
+    const logged: string[] = [];
+    const origError = console.error;
+    console.error = (...a: unknown[]) => { logged.push(a.map(String).join(" ")); };
+    let r: Awaited<ReturnType<typeof engine.fulfill>>;
+    try {
+      r = await engine.fulfill({});
+    } finally {
+      console.error = origError;
+    }
+    assert.equal(logged.length, 1, "one server-side log line per refusal");
+    assert.match(logged[0]!, /FAIL CLOSED: \[pq\] ML-DSA-65 signing failed: INTERNAL-DETAIL-xyz/);
     assert.equal(r.status, 503);
     assert.equal(r.receipt, null);
     assert.equal(r.pqReceipt, null);

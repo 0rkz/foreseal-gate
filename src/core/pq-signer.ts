@@ -18,6 +18,18 @@ import {
 } from "./pq.js";
 import type { PqPrivateKeyInput } from "./types.js";
 
+/** " ML-DSA signing needs Node >= 24.15.0; this is Node X." when `version` is
+ *  below that floor, else "". A bad key on a new enough Node must not be
+ *  blamed on the Node version. Numeric compare: "24.9.0" is below "24.15.0".
+ *  Not part of the package API; exported for tests. */
+export function nodeFloorHint(
+  version: string = (typeof process !== "undefined" && process.versions?.node) || "",
+): string {
+  const [major = 0, minor = 0] = version.split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const below = major < 24 || (major === 24 && minor < 15);
+  return below ? ` ML-DSA signing needs Node >= 24.15.0; this is Node ${version || "unknown"}.` : "";
+}
+
 type NodeCrypto = typeof import("node:crypto");
 
 function nodeCrypto(): NodeCrypto {
@@ -44,8 +56,8 @@ export function pqSignerFromKey(key: PqPrivateKeyInput): PqSigner {
       priv = c.createPrivateKey(key);
     } catch (err) {
       throw new Error(
-        `[pq] could not load the ML-DSA-65 private key (${err instanceof Error ? err.message : String(err)}). ` +
-          `ML-DSA signing needs Node >= 24.15.0; this is Node ${process.versions.node}.`,
+        `[pq] could not load the ML-DSA-65 private key (${err instanceof Error ? err.message : String(err)}).` +
+          nodeFloorHint(),
       );
     }
   } else if (key instanceof c.KeyObject) {
@@ -65,8 +77,8 @@ export function pqSignerFromKey(key: PqPrivateKeyInput): PqSigner {
     publicKey = new Uint8Array(c.createPublicKey(priv).export({ format: "raw-public" }));
   } catch (err) {
     throw new Error(
-      `[pq] could not export the ML-DSA-65 public key (${err instanceof Error ? err.message : String(err)}). ` +
-        `ML-DSA signing needs Node >= 24.15.0; this is Node ${process.versions.node}.`,
+      `[pq] could not export the ML-DSA-65 public key (${err instanceof Error ? err.message : String(err)}).` +
+        nodeFloorHint(),
     );
   }
   if (publicKey.length !== ML_DSA_65_PUBLIC_KEY_BYTES) {

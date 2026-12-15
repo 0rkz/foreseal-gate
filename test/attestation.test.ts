@@ -68,7 +68,9 @@ test("delivery tier: receipt verifies with package verifyReceipt", async () => {
   const body = JSON.stringify({ asset: "BTC", price: 64000, n: 42 });
   const receipt = await producer.signBody(body);
 
-  const verdict = await verifyReceipt(body, receipt);
+  // FAIL-CLOSED: verified=true requires the expected attester to be pinned.
+  const attester = producer.attesterAddress() as `0x${string}`;
+  const verdict = await verifyReceipt(body, receipt, attester);
   assert.equal(verdict.verified, true, verdict.reason);
   assert.equal(verdict.hashMatch, true);
   assert.equal(verdict.signerMatch, true);
@@ -106,7 +108,9 @@ test("provenance tier: recovered signer is the PROVIDER, not PPB", async () => {
   const body = JSON.stringify({ provider: "AcmeData", rows: [1, 2, 3] });
   const receipt = await producer.signBody(body);
 
-  const verdict = await verifyReceipt(body, receipt);
+  // FAIL-CLOSED: verified=true requires the expected attester to be pinned —
+  // here, the provider's own key (provenance tier).
+  const verdict = await verifyReceipt(body, receipt, providerAccount.address);
   assert.equal(verdict.verified, true, verdict.reason);
   assert.equal(
     verdict.recoveredSigner?.toLowerCase(),

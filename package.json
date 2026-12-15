@@ -1,6 +1,6 @@
 {
   "name": "@foreseal/gate",
-  "version": "0.1.2",
+  "version": "0.3.0",
   "description": "ForeSeal Gate — drop-in x402 Trust Middleware — front any data endpoint with USDC pay-per-call, an EIP-712 verify-before-act receipt (X-BYTE-Attestation), and delivery telemetry. Generalizes the PayPerByte x402 gateway. No new contracts.",
   "license": "MIT",
   "homepage": "https://payperbyte.io",
@@ -31,11 +31,15 @@
     "README.md",
     "LICENSE"
   ],
+  "engines": {
+    "node": ">=20.19.0"
+  },
   "scripts": {
     "build": "tsc",
     "test": "node --import tsx --test test/*.test.ts",
     "test:attestation": "tsx test/attestation.test.ts",
     "demo": "node --import tsx examples/verify-before-act-demo.ts",
+    "build:demo": "esbuild examples/verify-before-act-demo.ts --bundle --platform=node --format=cjs --banner:js='#!/usr/bin/env node' --outfile=../foreseal-demo/dist/cli.cjs",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "npm run build && npm test"
   },
@@ -52,10 +56,14 @@
     "gate"
   ],
   "peerDependencies": {
-    "express": "^4.21.0"
+    "express": "^4.21.0",
+    "@noble/post-quantum": "0.8.0"
   },
   "peerDependenciesMeta": {
     "express": {
+      "optional": true
+    },
+    "@noble/post-quantum": {
       "optional": true
     }
   },
@@ -67,8 +75,9 @@
     "viem": "^2.21.0"
   },
   "devDependencies": {
+    "@noble/post-quantum": "0.8.0",
     "@types/express": "^4.17.21",
-    "@types/node": "^22.7.0",
+    "@types/node": "^24.0.0",
     "express": "^4.21.0",
     "tsx": "^4.19.0",
     "typescript": "^5.6.0"

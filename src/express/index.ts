@@ -29,6 +29,7 @@ import { x402Version } from "@x402/core";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
 import { TrustEngine } from "../core/engine.js";
 import { buildDiscoveryExtension, buildManifestEntry } from "../core/discovery.js";
+import { PQ_HEADER, encodePqHeader } from "../core/pq.js";
 import type {
   TrustMiddlewareConfig,
   DeliveryScore,
@@ -322,6 +323,7 @@ export function trustMiddleware(cfg: TrustMiddlewareConfig): TrustHandler {
       accepts: engine.buildAccepts(),
       tier: engine.cfg.tier,
       attester: engine.attesterAddress(),
+      pq: engine.pqPublicInfo(),
     });
   };
 
@@ -357,6 +359,10 @@ async function fulfillAndRespond(
   // future engine change were to return one.
   if (result.status === 200 && result.receipt) {
     res.setHeader("X-BYTE-Attestation", JSON.stringify(result.receipt));
+    // Hybrid PQ stamp: only ever next to its classical receipt, on a 200.
+    if (result.pqReceipt) {
+      res.setHeader(PQ_HEADER, encodePqHeader(result.pqReceipt));
+    }
   }
   // Serve the EXACT bytes the engine read+signed (Buffer, not a re-encoded
   // string) so the buyer's keccak256(body) matches the receipt for ANY content

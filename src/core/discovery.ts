@@ -14,6 +14,7 @@
 
 import { declareDiscoveryExtension } from "@x402/extensions/bazaar";
 import type { DiscoveryConfig } from "./types.js";
+import { PQ_ALG, PQ_HEADER, toBase64Url } from "./pq.js";
 
 /** Bazaar discovery-extension input for a route. Mirrors the gateway's
  *  getExtensions(): minimal output example + bodyType for POST. */
@@ -47,6 +48,15 @@ export interface ManifestEntry {
     scheme: "EIP712-PayloadAttestation";
     tier: string;
     attester: string;
+    /** Present only when a hybrid PQ key is configured. The public key is
+     *  published HERE (out of band), never per response; buyers pin it. */
+    pq?: {
+      header: "X-BYTE-Attestation-PQ";
+      alg: "ML-DSA-65";
+      kid: string;
+      /** base64url of the raw 1,952-byte ML-DSA-65 public key. */
+      publicKey: string;
+    };
   };
 }
 
@@ -59,6 +69,8 @@ export interface ManifestOptions {
   accepts: unknown[];
   tier: string;
   attester: string | null;
+  /** The PQ stamp key (kid + raw public key), when configured. */
+  pq?: { kid: string; publicKey: Uint8Array } | null;
 }
 
 /** A single-resource manifest entry, shaped like the gateway's
@@ -79,6 +91,16 @@ export function buildManifestEntry(opts: ManifestOptions): ManifestEntry {
             scheme: "EIP712-PayloadAttestation",
             tier: opts.tier,
             attester: opts.attester,
+            ...(opts.pq
+              ? {
+                  pq: {
+                    header: PQ_HEADER,
+                    alg: PQ_ALG,
+                    kid: opts.pq.kid,
+                    publicKey: toBase64Url(opts.pq.publicKey),
+                  },
+                }
+              : {}),
           }
         : undefined,
   };

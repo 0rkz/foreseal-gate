@@ -11,9 +11,17 @@
  *                  unpaid → 402 (the payment gate is real, data is never free),
  *                  paid   → 200 + an X-BYTE-Attestation receipt over the EXACT
  *                  bytes.
- *   BUYER  side  — Foreseal Kit's verify-before-act (`verifyReceipt`, the same
- *                  two-leg hash+signer check the Kit's `verify()` ships) decides
- *                  ACT vs REFUSE before trusting a single byte.
+ *   BUYER  side  — verify-before-act decides ACT vs REFUSE before trusting a
+ *                  single byte.
+ *
+ * This demo's `verifyReceipt` and the shipped SDK now AGREE on the security legs:
+ * hash + signer (recovered under the net-PINNED domain) + refusal of a wire-domain
+ * that diverges from the consensus BYTE Library domain (scenario E below — the SDK's
+ * `verifyFromGatewayResponse` checks this too as of @payperbyte/sdk@0.1.5). The ONE
+ * remaining difference is expiry: this demo REFUSEs an expired receipt, while the
+ * SDK treats `expired` as ADVISORY (provenance is immutable — `verdict.expired` is
+ * surfaced for the caller to gate on). So A–F here match the SDK decision except
+ * that an expired-but-otherwise-valid receipt would be ACT+expired under the SDK.
  *
  * Six scenarios — one happy path and five attacks, each ending in a visible
  * ACT ✅ / REFUSE ❌ an outsider can watch:
@@ -244,6 +252,23 @@ async function main() {
   await decide("   → buyer verifies the raw bytes", binReceived, binReceipt, trustedAttester);
 
   console.log(green("\n✓ verify-before-act demo complete — every attack ended in REFUSE; only intact, trusted bytes were ACTed on.\n"));
+  console.log(
+    dim(
+      "Note: the ACT/REFUSE above matches the shipped @payperbyte/sdk decision\n" +
+        "(verify / verifyFromGatewayResponse: hash + signer under the net-pinned domain +\n" +
+        "consensus-domain refusal — scenario E) on every leg EXCEPT expiry: this demo REFUSEs an\n" +
+        "expired receipt, while the SDK treats `expired` as advisory (verdict.expired) for the\n" +
+        "caller to gate on. Integrate against the SDK README.\n",
+    ),
+  );
+  // post-run pointers (3 lines, dim — where to go next)
+  console.log(
+    dim(
+      "Live feeds (x402, USDC on Base): https://x402.payperbyte.io/feeds\n" +
+        "Docs & packages (free, MIT): https://payperbyte.io\n" +
+        "Agent starter kit ($39, optional — the packages stay free): https://payperbyte.gumroad.com/l/pvykda\n",
+    ),
+  );
 
   handler.stop();
   binHandler.stop();

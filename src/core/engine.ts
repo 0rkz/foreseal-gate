@@ -23,8 +23,10 @@ import type {
   TelemetrySink,
   TrustMiddlewareConfig,
 } from "./types.js";
-import { AttestationProducer } from "./attestation.js";
+import { AttestationProducer, PqSignError } from "./attestation.js";
 import { signerFromKey } from "./signer.js";
+import type { PqAttestation, PqSigner } from "./pq.js";
+import { pqSignerFromKey } from "./pq-signer.js";
 import {
   resolvePrice,
   meteredAtomic,
@@ -51,6 +53,10 @@ export interface FulfillResult {
   /** The receipt to set as X-BYTE-Attestation (null if attestation === 'off'
    *  or on a non-200). */
   receipt: ByteAttestation | null;
+  /** The hybrid PQ stamp to set as X-BYTE-Attestation-PQ, over the same stamp
+   *  as `receipt`. Null when no PQ key is configured, or whenever `receipt` is
+   *  null. */
+  pqReceipt: PqAttestation | null;
   /** Upstream content-type to echo. */
   contentType: string;
 }
@@ -138,6 +144,12 @@ export class TrustEngine {
    *  receipt is off). delivery → PPB attester; provenance → the provider. */
   attesterAddress(): string | null {
     return this.producer ? this.producer.attesterAddress() : null;
+  }
+
+  /** The PQ stamp key to publish out of band (kid + raw public key), or null
+   *  when receipts are off or no PQ key is configured. */
+  pqPublicInfo(): { kid: string; publicKey: Uint8Array } | null {
+    return this.producer ? this.producer.pqPublicInfo() : null;
   }
 
   /**
@@ -307,11 +319,34 @@ export class TrustEngine {
       }
 
       status = 200;
-      const receipt = this.producer
-        ? await this.producer.signCanonicalBytes(bodyBytes)
+      const stamp = this.producer
+        ? await this.producer.signStamp(bodyBytes)
         : null;
-      return this.finish(started, status, bodyBytes, contentType, true, receipt);
+      return this.finish(
+        started,
+        status,
+        bodyBytes,
+        contentType,
+        true,
+        stamp ? stamp.receipt : null,
+        stamp ? stamp.pq : null,
+      );
     } catch (err) {
+      if (err instanceof PqSignError) {
+        // Configured PQ stamp could not be made: refuse (no receipt, no body),
+        // the same posture as the gateway. The internal error stays server-side:
+        // logged here (message only, no key material), never on the wire.
+        console.error(
+          `[foreseal-gate] FAIL CLOSED: ${err.message} — refusing to serve a paid ` +
+            "response without its X-BYTE-Attestation-PQ stamp",
+        );
+        status = 503;
+        const errBody = encodeJson({
+          error: "attestation_pq_unavailable",
+          detail: "the configured post-quantum signing key could not sign; no receipt was issued",
+        });
+        return this.finish(started, status, errBody, "application/json", false, null);
+      }
       status = 502;
       const detail = err instanceof Error ? err.message : String(err);
       const errBody = encodeJson({ error: "upstream_unreachable", detail });
@@ -326,6 +361,7 @@ export class TrustEngine {
     contentType: string,
     ok: boolean,
     receipt: ByteAttestation | null,
+    pqReceipt: PqAttestation | null = null,
   ): FulfillResult {
     const row: TelemetryRow = {
       ts: new Date().toISOString(),
@@ -337,7 +373,14 @@ export class TrustEngine {
       attested: receipt ? this.cfg.tier : "off",
     };
     this.sink.record(row);
-    return { bodyBytes, status, receipt, contentType };
+    return {
+      bodyBytes,
+      status,
+      receipt,
+      // A PQ stamp never rides without its classical receipt.
+      pqReceipt: receipt ? pqReceipt : null,
+      contentType,
+    };
   }
 
   /** Off-rail metered price for a delivered payload (per-byte model). For the
@@ -357,7 +400,14 @@ function buildProducer(
   raw: TrustMiddlewareConfig,
   tier: AttestationTier,
 ): AttestationProducer | null {
-  if (tier === "off") return null;
+  if (tier === "off") {
+    if (raw.pqAttestationKey != null) {
+      throw new Error(
+        "[x402-middleware] pqAttestationKey is set but attestation is 'off': a PQ stamp only rides next to a classical receipt",
+      );
+    }
+    return null;
+  }
 
   let signer: Signer;
   if (tier === "provenance") {
@@ -383,7 +433,42 @@ function buildProducer(
     signer,
     domain: raw.attestationDomain,
     ttlS: raw.attestationTtlS,
+    pqSigner: buildPqSigner(raw, tier),
   });
+}
+
+/**
+ * The optional hybrid-PQ signer. Explicit `pqAttestationKey` wins; in the
+ * delivery tier only, the X402_MIDDLEWARE_ATTESTATION_PQ_KEY_FILE env names a
+ * PKCS#8 PEM file. (The provenance tier never falls back to the env: that key
+ * is the PPB attester's, not the provider's.) A configured key that cannot be
+ * read or loaded THROWS here — fail closed at construction, never a silent
+ * classical-only downgrade.
+ */
+function buildPqSigner(
+  raw: TrustMiddlewareConfig,
+  tier: AttestationTier,
+): PqSigner | undefined {
+  if (raw.pqAttestationKey != null) return pqSignerFromKey(raw.pqAttestationKey);
+  if (tier !== "delivery") return undefined;
+  const file = process.env.X402_MIDDLEWARE_ATTESTATION_PQ_KEY_FILE;
+  if (!file) return undefined;
+  let pem: string;
+  try {
+    // Reached at call time, never a static import: keeps this package free of
+    // static Node built-in imports so its verify path bundles for browsers.
+    const fs =
+      typeof process.getBuiltinModule === "function"
+        ? (process.getBuiltinModule("node:fs") as typeof import("node:fs") | undefined)
+        : undefined;
+    if (!fs) throw new Error("node:fs is not available in this runtime");
+    pem = fs.readFileSync(file, "utf8");
+  } catch (err) {
+    throw new Error(
+      `[x402-middleware] X402_MIDDLEWARE_ATTESTATION_PQ_KEY_FILE is set but unreadable (${err instanceof Error ? err.message : String(err)})`,
+    );
+  }
+  return pqSignerFromKey(pem);
 }
 
 function joinUrl(base: string, pathAndQuery: string): string {

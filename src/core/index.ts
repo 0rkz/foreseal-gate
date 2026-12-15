@@ -21,8 +21,42 @@ export {
   PAYLOAD_ATTESTATION_TYPES,
 } from "./attestation.js";
 export { signerFromKey } from "./signer.js";
-export { verifyReceipt, parseReceiptHeader } from "./verify.js";
-export type { ReceiptVerdict } from "./verify.js";
+export {
+  verifyReceipt,
+  verifyProvenance,
+  parseReceiptHeader,
+  verifyEmbeddedAttestation,
+  verifyHybridReceipt,
+} from "./verify.js";
+export type {
+  ReceiptVerdict,
+  VerifyMode,
+  VerifyOptions,
+  PqVerifyOptions,
+  HybridVerifyOptions,
+} from "./verify.js";
+export {
+  PQ_HEADER,
+  PQ_ALG,
+  PQ_VERSION,
+  PQ_MESSAGE_PREFIX,
+  ML_DSA_65_PUBLIC_KEY_BYTES,
+  ML_DSA_65_SIGNATURE_BYTES,
+  stampDigest,
+  pqMessage,
+  pqKid,
+  encodePqHeader,
+  parsePqHeader,
+  signPqStamp,
+  verifyPqLeg,
+  decodePqPublicKey,
+  toBase64Url,
+  fromBase64Url,
+} from "./pq.js";
+export type { PqAttestation, PqSigner, PqVerdict, StampFields } from "./pq.js";
+export type { HybridStamp } from "./attestation.js";
+export { PqSignError } from "./attestation.js";
+export { pqSignerFromKey } from "./pq-signer.js";
 export {
   resolvePrice,
   meteredAtomic,

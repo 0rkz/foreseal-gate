@@ -204,8 +204,9 @@ app.get("/.well-known/x402.json", (_req, res) => {
 
 ## Changelog
 
-**Unreleased**
+**0.4.0**
 - **New, non-breaking: opt-in hybrid post-quantum stamp.** It adds `X-BYTE-Attestation-PQ` (ML-DSA-65) next to the unchanged classical receipt, plus `verifyHybridReceipt` and a `pq` option on `verifyReceipt` / `verifyEmbeddedAttestation`, and publishes the key in the manifest's `receipt.pq`. See [Hybrid post-quantum stamp](#hybrid-post-quantum-stamp-opt-in). Without a PQ key or pin, behaviour is byte-identical to 0.3.0.
+- **A request-time PQ signing failure is logged.** If a configured PQ key fails to sign a paid response, the response is still refused with a 503 (`attestation_pq_unavailable`), and the server writes one `console.error` line with the signing error's message. Key material is never logged, and the 503 body is unchanged. If you plug in your own `PqSigner`, its error message is logged as is.
 
 **0.3.0**
 - **New, non-breaking: opt-in `archival` mode** on `verifyReceipt` and `verifyEmbeddedAttestation` (`{ mode: "archival" }`), plus a separately-named `verifyProvenance(...)` convenience export. Answers the timeless provenance question ("did this key sign these exact bytes, ever?") instead of the default freshness-gated question ("is this safe to act on now?") — see [Two different questions](#two-different-questions-safe-to-act-now-vs-did-this-key-sign-this-ever) above. Default behavior (no `opts`, or any `mode` other than the literal `"archival"`) is byte-identical to 0.2.0 — every 0.2.0 test still passes unchanged. `ReceiptVerdict` gained `mode` and `assertion` fields so a verdict is self-describing and can't be misread later as the other question's answer.
